@@ -1,6 +1,7 @@
 import { Maximize2 } from "lucide-react";
 import { memo } from "react";
 import type { CellValue } from "@/types/database";
+import { cellContent } from "./cellContent";
 import { CellText } from "./CellText";
 import type { DataGridProps } from "./DataGrid";
 import { HEADER_HEIGHT, isNumeric, ROW_HEIGHT, withExtra } from "./gridLayout";
@@ -64,7 +65,14 @@ export const GridRow = memo(function GridRow({
             style={{ gridColumn: column + (rowActions ? 2 : 1) }}
             {...positionAttributes(row, column)}
           >
-            {custom === undefined ? <CellText value={value} alignRight={alignRight} /> : custom}
+            {custom === undefined ? (
+              <CellText
+                value={cellContent(values, column, columnTypes[column])}
+                alignRight={alignRight}
+              />
+            ) : (
+              custom
+            )}
             {active && value !== null && value !== "" && (
               <button
                 type="button"

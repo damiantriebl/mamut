@@ -10,6 +10,7 @@ import type {
   TableMetadata,
   ViewInfo,
 } from "@/types/database";
+import type { VectorColumn } from "@/types/vectors";
 import { SchemaExplorer, type SchemaExplorerProps } from "./SchemaExplorer";
 
 vi.mock("@/services/database");
@@ -106,6 +107,7 @@ beforeEach(() => {
     index_count: 3,
     schema_count: 1,
   });
+  vi.mocked(db.vectorColumns).mockResolvedValue({ extension: null, columns: [] });
   vi.mocked(db.tableMetadata).mockResolvedValue(CLIENTES);
   vi.mocked(db.tableIndexes).mockResolvedValue([
     index("clientes_pkey", { is_primary: true, is_unique: true }),
@@ -519,6 +521,114 @@ describe("Índices", () => {
     );
     expect(await screen.findByRole("menuitem", { name: "Ver definición" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Borrar índice…" })).not.toBeInTheDocument();
+  });
+});
+
+describe("Vectores", () => {
+  const vector = (table: string, name: string, extra: Partial<VectorColumn> = {}): VectorColumn => ({
+    table: { schema: "public", name: table },
+    column: name,
+    type: "vector",
+    dimensions: 384,
+    relation: "table",
+    row_count: 1200,
+    indexed: false,
+    ...extra,
+  });
+  const found = (...columns: VectorColumn[]) => ({
+    extension: { version: "1.0.0", schema: "public" },
+    columns,
+  });
+  const EMBEDDING = column("embedding", { data_type: "vector(384)", udt_name: "vector" });
+
+  it("marca las tablas y vistas que tienen, y abre el análisis desde su menú", async () => {
+    vi.mocked(db.vectorColumns).mockResolvedValue(
+      found(vector("clientes", "embedding"), vector("resumen", "v", { relation: "view" })),
+    );
+    const { user, props } = open();
+    expect(await item("clientes, unas 1.200 filas, con vectores")).toBeInTheDocument();
+    expect(await item("pedidos, unas 10 filas")).toBeInTheDocument();
+    await choose(user, "Acciones de clientes", "Analizar vectores");
+    expect(props.onOpenVectors).toHaveBeenLastCalledWith(
+      { schema: "public", name: "clientes" },
+      "embedding",
+    );
+
+    await user.click(await item("Vistas, 2"));
+    expect(await item("resumen, vista materializada, con vectores")).toBeInTheDocument();
+    expect(await item("clientes_activos, vista")).toBeInTheDocument();
+    await choose(user, "Acciones de resumen", "Analizar vectores");
+    expect(props.onOpenVectors).toHaveBeenLastCalledWith({ schema: "public", name: "resumen" }, "v");
+  });
+
+  it("con varias columnas ofrece cada una", async () => {
+    vi.mocked(db.vectorColumns).mockResolvedValue(
+      found(vector("clientes", "titulo_v"), vector("clientes", "texto_v")),
+    );
+    const { user, props } = open();
+    await item(/con vectores$/);
+    await choose(user, "Acciones de clientes", "Analizar vectores de texto_v");
+    expect(props.onOpenVectors).toHaveBeenCalledWith(
+      { schema: "public", name: "clientes" },
+      "texto_v",
+    );
+  });
+
+  it("en el detalle, la columna se abre con clic y sus índices dicen de qué tipo son", async () => {
+    vi.mocked(db.vectorColumns).mockResolvedValue(found(vector("clientes", "embedding")));
+    vi.mocked(db.tableMetadata).mockResolvedValue({
+      columns: [column("nombre"), EMBEDDING],
+      foreign_keys: [],
+    });
+    vi.mocked(db.tableIndexes).mockResolvedValue([
+      index("por_nombre", { columns: ["nombre"] }),
+      index("por_sentido", { columns: ["embedding"], index_type: "hnsw" }),
+    ]);
+    const { user, props } = open();
+    await item(/con vectores$/);
+    await expand(user, /^clientes/);
+    await user.click(await item("nombre, text"));
+    expect(props.onOpenVectors).not.toHaveBeenCalled();
+    await user.click(await item("embedding, vector(384)"));
+    await user.keyboard("{Enter}");
+    expect(vi.mocked(props.onOpenVectors).mock.calls).toEqual([
+      [{ schema: "public", name: "clientes" }, "embedding"],
+      [{ schema: "public", name: "clientes" }, "embedding"],
+    ]);
+    expect(await item(/^Índice por_sentido/)).toHaveTextContent("hnsw");
+    expect(await item(/^Índice por_nombre/)).not.toHaveTextContent("btree");
+  });
+
+  it("se lee una vez por versión, y si falla lo demás sigue andando", async () => {
+    vi.mocked(db.vectorColumns).mockRejectedValueOnce("sin permiso");
+    const { user, props, change } = open();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("No se pudo saber qué tablas tienen vectores");
+    expect(alert).toHaveTextContent("sin permiso");
+    await user.click(await item(/^clientes/));
+    expect(props.onOpenTable).toHaveBeenCalled();
+    expect(db.vectorColumns).toHaveBeenCalledTimes(1);
+
+    vi.mocked(db.vectorColumns).mockResolvedValue(found(vector("clientes", "embedding")));
+    await user.click(within(alert).getByRole("button", { name: "Reintentar" }));
+    expect(await item(/^clientes.*con vectores$/)).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    change({ refreshKey: 1 });
+    await waitFor(() => expect(db.vectorColumns).toHaveBeenCalledTimes(3));
+  });
+
+  it("el índice común no deja elegir una columna vectorial y dice dónde se crea el suyo", async () => {
+    vi.mocked(db.tableMetadata).mockResolvedValue({
+      columns: [column("nombre"), EMBEDDING],
+      foreign_keys: [],
+    });
+    const { user } = open();
+    await choose(user, "Acciones de clientes", "Crear índice…");
+    const embedding = await screen.findByLabelText("embedding");
+    expect(embedding).toBeDisabled();
+    expect(embedding).toHaveAccessibleDescription("Su índice se crea en la pestaña de vectores.");
+    expect(screen.getByLabelText("nombre")).toBeEnabled();
+    expect(screen.getByLabelText("nombre")).not.toHaveAccessibleDescription();
   });
 });
 

@@ -1,5 +1,6 @@
 import type { CellValue, ColumnInfo } from "@/types/database";
 import { formatJson } from "@/utils/format";
+import { isVectorType, vectorProblem } from "@/utils/vector";
 
 /** `line` es un campo de una línea; `text`, uno que conserva los saltos de línea. */
 export type EditorKind = "boolean" | "enum" | "date" | "datetime" | "json" | "line" | "text";
@@ -79,6 +80,9 @@ export function validateDraft(column: ColumnInfo, draft: string | null): string 
     } catch {
       return "El JSON no es válido. Revisá comillas, comas y llaves.";
     }
+  }
+  if (isVectorType(column.udt_name)) {
+    return vectorProblem(draft, column.udt_name, column.data_type);
   }
   return null;
 }

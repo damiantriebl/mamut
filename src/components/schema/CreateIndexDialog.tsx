@@ -27,6 +27,7 @@ import { db } from "@/services/database";
 import type { Environment } from "@/types/connection";
 import type { TableRef } from "@/types/database";
 import { errorToString } from "@/utils/error";
+import { isVectorType } from "@/utils/vector";
 import { LoadError } from "./Section";
 import { createIndexSql, suggestIndexName } from "./sql";
 import type { TableLoaders } from "./TableDetails";
@@ -138,26 +139,35 @@ export function CreateIndexDialog({
                 {metadata.data.columns.map((column) => {
                   const position = columns.indexOf(column.name) + 1;
                   const inputId = `${id}-column-${column.name}`;
+                  const isVector = isVectorType(column.udt_name);
                   return (
-                    <div key={column.name} className="flex items-center gap-2 px-2 py-1">
-                      <Checkbox
-                        id={inputId}
-                        checked={position > 0}
-                        disabled={creating}
-                        onCheckedChange={() => toggleColumn(column.name)}
-                      />
-                      <Label
-                        htmlFor={inputId}
-                        className="min-w-0 truncate font-mono text-xs font-normal"
-                      >
-                        {column.name}
-                      </Label>
-                      <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">
-                        {column.data_type}
-                      </span>
-                      <span className="w-5 shrink-0 text-right text-xs tabular-nums">
-                        {position > 0 && `${position}º`}
-                      </span>
+                    <div key={column.name} className="px-2 py-1">
+                      <div className="flex items-center gap-2">
+                        <Checkbox
+                          id={inputId}
+                          checked={position > 0}
+                          disabled={creating || isVector}
+                          aria-describedby={isVector ? `${inputId}-why` : undefined}
+                          onCheckedChange={() => toggleColumn(column.name)}
+                        />
+                        <Label
+                          htmlFor={inputId}
+                          className="min-w-0 truncate font-mono text-xs font-normal"
+                        >
+                          {column.name}
+                        </Label>
+                        <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground">
+                          {column.data_type}
+                        </span>
+                        <span className="w-5 shrink-0 text-right text-xs tabular-nums">
+                          {position > 0 && `${position}º`}
+                        </span>
+                      </div>
+                      {isVector && (
+                        <p id={`${inputId}-why`} className="pl-6 text-xs text-muted-foreground">
+                          Su índice se crea en la pestaña de vectores.
+                        </p>
+                      )}
                     </div>
                   );
                 })}

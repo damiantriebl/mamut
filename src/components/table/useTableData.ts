@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { db } from "@/services/database";
 import type { CellValue, Filter, QueryResult, Sort, TableRef } from "@/types/database";
 import { errorToString } from "@/utils/error";
@@ -6,7 +6,9 @@ import { readStored, writeStored } from "@/utils/storage";
 
 /** Lo máximo que devuelve el motor en una página. */
 export const ALL_ROWS = 10_000;
-export const PAGE_SIZES = [50, 100, 250, ALL_ROWS];
+/** Con vectores de 18 KB cada uno, diez mil filas serían cientos de MB. */
+export const MAX_VECTOR_ROWS = 1000;
+export const PAGE_SIZES = [50, 100, 250, MAX_VECTOR_ROWS, ALL_ROWS];
 const PAGE_SIZE_KEY = "table:pageSize";
 /** Antes de esto, el botón de cancelar aparecería y se iría en cada carga normal. */
 const SLOW_MS = 2000;
@@ -35,13 +37,22 @@ export function useTableData(
   initialFilters: Filter[],
   refreshKey: number,
   active: boolean,
+  /** `null` mientras no se sabe si la tabla tiene vectores. */
+  maxPageSize: number | null,
 ) {
-  const [request, setRequest] = useState<TableRequest>(() => ({
+  const [chosen, setChosen] = useState<TableRequest>(() => ({
     filters: initialFilters,
     sort: null,
     page: 1,
     pageSize: storedPageSize(),
   }));
+  const waiting = maxPageSize === null && chosen.pageSize > MAX_VECTOR_ROWS;
+  // El límite no toca lo elegido: vuelve a valer si la tabla deja de tener vectores.
+  const pageSize = Math.min(chosen.pageSize, maxPageSize ?? MAX_VECTOR_ROWS);
+  const request = useMemo(
+    () => (pageSize === chosen.pageSize ? chosen : { ...chosen, pageSize }),
+    [chosen, pageSize],
+  );
   const [version, setVersion] = useState(0);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [loading, setLoading] = useState(true);
@@ -53,7 +64,7 @@ export function useTableData(
 
   useEffect(() => {
     // Oculta no lee: ocuparía la conexión sin que se vea qué está haciendo esperar.
-    if (!active) return;
+    if (!active || waiting) return;
     const wanted = [request, version, refreshKey];
     if (wanted.every((value, i) => value === settled.current[i])) return;
     let current = true;
@@ -88,7 +99,7 @@ export function useTableData(
         if (result.rows.length === 0 && page > 1) {
           // La página se quedó sin filas, por ejemplo al borrar la última: ir a la última que hay.
           const lastPage = Math.max(1, Math.ceil(totalRows / pageSize));
-          setRequest({ ...request, page: Math.min(page - 1, lastPage) });
+          setChosen((r) => ({ ...r, page: Math.min(page - 1, lastPage) }));
           return;
         }
         setLoaded({ request, result, totalRows });
@@ -108,11 +119,11 @@ export function useTableData(
       // Si no se pudo cortar, lo que venga después espera su turno y también se cancela.
       if (pending) db.cancel(id).catch(() => {});
     };
-  }, [schema, name, request, version, refreshKey, active]);
+  }, [schema, name, request, version, refreshKey, active, waiting]);
 
   /** Otro filtro, orden o tamaño cambia qué filas hay en cada página: se vuelve a la primera. */
   const change = (next: Partial<TableRequest>) =>
-    setRequest((r) => ({ ...r, page: 1, ...next }));
+    setChosen((r) => ({ ...r, page: 1, ...next }));
 
   return {
     request,

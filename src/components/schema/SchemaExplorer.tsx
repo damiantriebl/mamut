@@ -22,12 +22,14 @@ import type { ExplorerActions } from "./actions";
 import { CreateIndexDialog } from "./CreateIndexDialog";
 import { ProceduresSection } from "./ProceduresSection";
 import { matches } from "./search";
+import { LoadError } from "./Section";
 import { StatisticsFooter } from "./StatisticsFooter";
 import { TablesSection } from "./TablesSection";
 import { Tree } from "./Tree";
 import { useFavorites } from "./useFavorites";
 import { rememberByTable, useLoad } from "./useLoad";
 import { useOpenNodes } from "./useOpenNodes";
+import { groupByTable } from "./vectors";
 import { ViewsSection } from "./ViewsSection";
 
 export interface SchemaExplorerProps {
@@ -68,6 +70,8 @@ function Explorer({
   const views = useLoad(db.views, version);
   const procedures = useLoad(db.procedures, version);
   const statistics = useLoad(db.statistics, version);
+  const overview = useLoad(db.vectorColumns, version);
+  const vectors = useMemo(() => groupByTable(overview.data?.columns ?? []), [overview.data]);
   const loaders = useMemo(
     () => ({
       metadata: rememberByTable(db.tableMetadata),
@@ -196,11 +200,24 @@ function Explorer({
           nodes={nodes}
           favorites={favorites}
           loaders={loaders}
+          vectors={vectors}
           actions={actions}
         />
-        <ViewsSection loaded={views} search={search} nodes={nodes} actions={actions} />
+        <ViewsSection
+          loaded={views}
+          search={search}
+          nodes={nodes}
+          vectors={vectors}
+          actions={actions}
+        />
         <ProceduresSection loaded={procedures} search={search} nodes={nodes} actions={actions} />
       </Tree>
+      {overview.error && (
+        <LoadError
+          message="No se pudo saber qué tablas tienen vectores. Lo demás funciona igual."
+          loaded={overview}
+        />
+      )}
       <StatisticsFooter loaded={statistics} />
 
       {exporting && (

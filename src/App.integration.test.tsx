@@ -103,6 +103,7 @@ beforeEach(() => {
       { schema: "public", name: "clientes", row_count: 2 },
     ],
     get_views: () => [],
+    get_vector_columns: () => ({ extension: null, columns: [] }),
     get_stored_procedures: () => [],
     get_database_statistics: () => ({
       database_size: 1,

@@ -1,11 +1,13 @@
 import { useCallback } from "react";
 import { Copy, FileCode2, Key, Link2, Trash2, Zap } from "lucide-react";
 import type { ColumnInfo, IndexInfo, TableMetadata, TableRef } from "@/types/database";
+import type { VectorColumn } from "@/types/vectors";
 import { formatBytes } from "@/utils/format";
 import type { ExplorerActions } from "./actions";
 import { LoadError, TreeNote } from "./Section";
 import { TreeItem } from "./TreeItem";
 import { useLoad } from "./useLoad";
+import { VectorMark } from "./vectors";
 
 /** Lecturas por tabla, recordadas hasta que se actualiza la estructura. */
 export interface TableLoaders {
@@ -17,8 +19,11 @@ interface TableDetailsProps {
   table: TableRef;
   level: number;
   loaders: TableLoaders;
+  vectors: VectorColumn[];
   actions: ExplorerActions;
 }
+
+const VECTOR_INDEXES = ["hnsw", "ivfflat"];
 
 const ICON = "h-3.5 w-3.5 shrink-0 text-muted-foreground";
 
@@ -33,11 +38,21 @@ function columnFacts(column: ColumnInfo) {
   ].filter(Boolean);
 }
 
-function Column({ column, level }: { column: ColumnInfo; level: number }) {
+function Column({
+  column,
+  level,
+  onOpenVectors,
+}: {
+  column: ColumnInfo;
+  level: number;
+  /** Solo en columnas vectoriales. */
+  onOpenVectors?: () => void;
+}) {
   const facts = columnFacts(column);
   const extra = [
     column.default_value !== null && `por defecto: ${column.default_value}`,
     column.enum_values && `valores: ${column.enum_values.join(", ")}`,
+    onOpenVectors && "Clic para analizar sus vectores",
   ].filter(Boolean);
   return (
     <TreeItem
@@ -49,10 +64,13 @@ function Column({ column, level }: { column: ColumnInfo; level: number }) {
           <Key className={ICON} />
         ) : column.is_foreign_key ? (
           <Link2 className={ICON} />
+        ) : onOpenVectors ? (
+          <VectorMark />
         ) : (
           <span className="w-3.5 shrink-0" />
         )
       }
+      onActivate={onOpenVectors}
       content={
         <>
           <span className="max-w-[70%] shrink-0 truncate font-mono text-xs">{column.name}</span>
@@ -93,6 +111,11 @@ function Index({
           {index.is_unique && !index.is_primary && (
             <span className="ml-auto shrink-0 text-xs text-muted-foreground">único</span>
           )}
+          {VECTOR_INDEXES.includes(index.index_type) && (
+            <span className="ml-auto shrink-0 text-xs text-muted-foreground">
+              {index.index_type}
+            </span>
+          )}
         </>
       }
       menuLabel={`Acciones del índice ${index.name}`}
@@ -120,7 +143,7 @@ function Index({
 }
 
 /** Columnas, relaciones e índices de una tabla desplegada. */
-export function TableDetails({ table, level, loaders, actions }: TableDetailsProps) {
+export function TableDetails({ table, level, loaders, vectors, actions }: TableDetailsProps) {
   const { schema, name } = table;
   const metadata = useLoad(
     useCallback(() => loaders.metadata({ schema, name }), [loaders, schema, name]),
@@ -138,7 +161,16 @@ export function TableDetails({ table, level, loaders, actions }: TableDetailsPro
       )}
       {!metadata.data && metadata.loading && <TreeNote level={note}>Cargando…</TreeNote>}
       {metadata.data?.columns.map((column) => (
-        <Column key={column.name} column={column} level={level} />
+        <Column
+          key={column.name}
+          column={column}
+          level={level}
+          onOpenVectors={
+            vectors.some((v) => v.column === column.name)
+              ? () => actions.openVectors(table, column.name)
+              : undefined
+          }
+        />
       ))}
 
       {relations.length > 0 && <TreeNote level={note}>Relaciones</TreeNote>}
