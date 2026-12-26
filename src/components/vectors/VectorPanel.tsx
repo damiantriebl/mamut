@@ -12,6 +12,7 @@ import { keyFilters } from "./rows";
 import { SearchView } from "./search/SearchView";
 
 export interface VectorPanelProps {
+  connectionKey: string;
   target: VectorTarget;
   environment: Environment | null;
   /** Al cambiar, otra pestaña o una importación pudo modificar los datos. */
@@ -30,6 +31,7 @@ const VIEWS: { value: View; label: string }[] = [
 ];
 
 export function VectorPanel({
+  connectionKey,
   target,
   environment,
   refreshKey,
@@ -142,6 +144,7 @@ export function VectorPanel({
                 />
               ) : (
                 <HealthView
+                  connectionKey={connectionKey}
                   column={column}
                   extensionVersion={extension.version}
                   environment={environment}

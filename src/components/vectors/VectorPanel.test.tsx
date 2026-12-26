@@ -41,6 +41,7 @@ function open() {
   const onOpenTable = vi.fn();
   const panel = (refreshKey: number) => (
     <VectorPanel
+      connectionKey="local"
       target={column}
       environment="development"
       refreshKey={refreshKey}

@@ -62,6 +62,7 @@ export const TabPanel = memo(function TabPanel({
           />
         ) : tab.kind === "vectors" ? (
           <VectorPanel
+            connectionKey={connectionKey}
             target={tab}
             environment={environment}
             refreshKey={seenRefresh.current}
