@@ -58,7 +58,21 @@ Los atajos de teclado están en la aplicación, con <kbd>F1</kbd>.
 
 ## Instalación
 
-Por ahora se compila desde el código. En Windows hace falta:
+Descargá `Mamut_<versión>_x64-setup.exe` de la
+[última versión](https://github.com/damiantriebl/mamut/releases/latest). Es para Windows de 64 bits, se
+prueba en Windows 11 y no pide permisos de administrador.
+
+El instalador no está firmado, así que Windows puede avisar que «protegió su PC». Para seguir, elegí
+**Más información** y **Ejecutar de todas formas**. Si querés comprobar antes que el archivo es el
+publicado, compará su SHA-256 con el que figura en la versión:
+
+```powershell
+Get-FileHash .\Mamut_*_x64-setup.exe
+```
+
+### Compilar desde el código
+
+En Windows hace falta:
 
 - [Node.js](https://nodejs.org) 24, o 22.22 en adelante, y [pnpm](https://pnpm.io) 10.
 - [Rust](https://rustup.rs) estable.

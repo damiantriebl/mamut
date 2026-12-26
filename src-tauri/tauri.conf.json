@@ -27,6 +27,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Damian Triebl",
+    "copyright": "Copyright (c) 2025-2026 Damian Triebl",
+    "homepage": "https://github.com/damiantriebl/mamut",
+    "shortDescription": "Cliente de escritorio para PostgreSQL",
+    "category": "DeveloperTool",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -36,7 +41,8 @@
     ],
     "windows": {
       "nsis": {
-        "installerIcon": "icons/icon.ico"
+        "installerIcon": "icons/icon.ico",
+        "languages": ["SpanishInternational"]
       }
     }
   }
