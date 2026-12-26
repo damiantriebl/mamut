@@ -207,7 +207,14 @@ pub(crate) async fn query_text(client: &Client, query: &str) -> Result<TextResul
     // Ese protocolo no informa los tipos, así que se piden aparte. Las dos
     // operaciones salen juntas y no suman otra ida y vuelta.
     let (statement, messages) = if sql::statement_count(query) == 1 {
-        let (statement, messages) = tokio::join!(client.prepare(query), client.simple_query(query));
+        let (mut statement, messages) =
+            tokio::join!(client.prepare(query), client.simple_query(query));
+        let cut = |e: &tokio_postgres::Error| e.code() == Some(&SqlState::QUERY_CANCELED);
+        if messages.is_ok() && statement.as_ref().err().is_some_and(cut) {
+            // El corte frenó solo la preparación y la consulta terminó igual. Sin los tipos,
+            // los números llegarían como texto.
+            statement = client.prepare(query).await;
+        }
         (Some(statement), messages)
     } else {
         (None, client.simple_query(query).await)
@@ -295,7 +302,8 @@ impl Relation {
                     FROM pg_index i
                     CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY k(num, ord)
                     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.num
-                    WHERE i.indrelid = c.oid AND i.indisprimary
+                    -- Las del final pueden ser de INCLUDE, que no son parte de la clave.
+                    WHERE i.indrelid = c.oid AND i.indisprimary AND k.ord <= i.indnkeyatts
                  ) AS key
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                  WHERE {}",
@@ -339,7 +347,7 @@ pub(crate) async fn table_metadata(
                 a.attidentity <> '' AS is_identity,
                 a.attidentity = 'a' AS identity_always,
                 a.attgenerated <> '' AS is_generated,
-                coalesce(a.attnum = ANY (pk.indkey::int2[]), false) AS is_primary_key,
+                coalesce(a.attnum = ANY ((pk.indkey::int2[])[0:pk.indnkeyatts - 1]), false) AS is_primary_key,
                 EXISTS (SELECT 1 FROM pg_constraint f
                         WHERE f.conrelid = c.oid AND f.contype = 'f'
                           AND a.attnum = ANY (f.conkey)) AS is_foreign_key,
@@ -412,7 +420,7 @@ pub(crate) fn describe_error(error: &tokio_postgres::Error) -> String {
 
 /// Valor para la pantalla. Lo que JSON no representa sin pérdida (numeric,
 /// fechas, uuid, json...) viaja como el texto exacto de Postgres.
-fn to_json(text: Option<String>, column_type: Option<&Type>) -> Value {
+pub(crate) fn to_json(text: Option<String>, column_type: Option<&Type>) -> Value {
     let Some(text) = text else {
         return Value::Null;
     };
@@ -630,6 +638,26 @@ impl SimpleDatabase {
         operation.finish(result).await
     }
 
+    /// Una lectura que puede tardar. Con `run_id` se puede cancelar, también mientras
+    /// espera su turno.
+    pub(crate) async fn read_cancellable<T>(
+        &self,
+        run_id: Option<&str>,
+        work: impl AsyncFnOnce(&Client) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let connection = self.connection()?;
+        let control = self.runs.start(run_id)?;
+        let operation = tokio::select! {
+            biased;
+            () = control.cancelled() => {
+                return Err(format!("{CANCELLED} antes de empezar."));
+            }
+            operation = connection.operation(Purpose::Read, true, || self.check_active(&connection)) => operation?,
+        };
+        let result = cancellable(&operation, &control, work(&operation)).await;
+        operation.finish(result).await
+    }
+
     /// Consulta escrita por el usuario en el editor. Con `run_id` se puede cancelar.
     pub async fn execute_query(
         &self,
@@ -727,17 +755,8 @@ impl SimpleDatabase {
         request: &BrowseRequest,
         run_id: Option<&str>,
     ) -> Result<QueryResult, String> {
-        let connection = self.connection()?;
-        let control = self.runs.start(run_id)?;
-        let operation = tokio::select! {
-            biased;
-            () = control.cancelled() => {
-                return Err(format!("{CANCELLED} antes de empezar."));
-            }
-            operation = connection.operation(Purpose::Read, true, || self.check_active(&connection)) => operation?,
-        };
-        let result = cancellable(&operation, &control, browse(&operation, request)).await;
-        operation.finish(result).await
+        self.read_cancellable(run_id, async |client| browse(client, request).await)
+            .await
     }
 
     /// Ejecuta `{change} WHERE ... {suffix}` sobre la fila que tiene esa clave. Si
@@ -973,6 +992,12 @@ impl SimpleDatabase {
     pub async fn drop_index(&self, schema: &str, name: &str) -> Result<(), String> {
         let query = format!("DROP INDEX {}", sql::qualified(schema, name));
         self.change_structure(&query).await
+    }
+
+    /// Con qué abrir otra conexión a esta misma base, aunque para entonces la pantalla
+    /// esté en otra o haya una transacción abierta.
+    pub(crate) fn config(&self) -> Result<Config, String> {
+        Ok(self.connection()?.config().clone())
     }
 
     /// Conexión independiente para exportar o importar. No frena la pantalla y lo
