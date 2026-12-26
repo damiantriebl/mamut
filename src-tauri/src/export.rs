@@ -420,7 +420,7 @@ async fn export_sql(
     }
 
     output.write(&format!(
-        "-- {} de {}\n-- Generado por PostgressAdmin el {}\n",
+        "-- {} de {}\n-- Generado por Colmillo el {}\n",
         if backup { "Respaldo" } else { "Datos" },
         // Un salto de línea en el nombre cortaría el comentario.
         name.replace(['\n', '\r'], " "),

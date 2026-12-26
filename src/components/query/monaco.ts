@@ -10,7 +10,7 @@ self.MonacoEnvironment = { getWorker: () => new EditorWorker() };
 // Sin esto, @monaco-editor/react baja el editor de un CDN y no anda sin internet.
 loader.config({ monaco });
 
-export const THEME = "postgress";
+export const THEME = "colmillo";
 
 // Monaco solo acepta hexadecimales: son los tokens de `.dark` en src/index.css.
 monaco.editor.defineTheme(THEME, {

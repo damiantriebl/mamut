@@ -1,4 +1,4 @@
-# PostgressAdmin
+# Colmillo
 
 Cliente de escritorio para PostgreSQL: guardás tus conexiones, recorrés la estructura, editás datos y
 ejecutás SQL. Está hecho con [Tauri 2](https://tauri.app), React y TypeScript, con el motor en Rust.
@@ -65,8 +65,8 @@ Por ahora se compila desde el código. En Windows hace falta:
 - [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), que ya viene con Windows 11.
 
 ```sh
-git clone https://github.com/damiantriebl/postgressAdmin
-cd postgressAdmin
+git clone https://github.com/damiantriebl/colmillo
+cd colmillo
 pnpm install
 pnpm tauri build
 ```
@@ -123,8 +123,8 @@ Todo queda en tu equipo. La aplicación solo se conecta a los servidores que le 
 | Qué | Dónde |
 | --- | --- |
 | Contraseñas de conexiones guardadas | Administrador de credenciales de Windows |
-| Conexiones guardadas, sin contraseña | `%APPDATA%\com.postgress.app\connection_profiles.json` |
-| Consultas abiertas, historial, favoritas y preferencias | Almacenamiento local de la aplicación, en `%LOCALAPPDATA%\com.postgress.app` |
+| Conexiones guardadas, sin contraseña | `%APPDATA%\io.github.damiantriebl.colmillo\connection_profiles.json` |
+| Consultas abiertas, historial, favoritas y preferencias | Almacenamiento local de la aplicación, en `%LOCALAPPDATA%\io.github.damiantriebl.colmillo` |
 
 Las consultas abiertas y el historial se guardan sin cifrar. Las que parecen llevar una contraseña o un
 token (`PASSWORD '…'`, `clave = '…'`, una URL con clave) no se guardan. Se detectan por el nombre: un

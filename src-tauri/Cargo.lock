@@ -624,6 +624,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "colmillo"
+version = "0.1.0"
+dependencies = [
+ "bhtsne",
+ "chrono",
+ "env_logger",
+ "keyring",
+ "log",
+ "native-tls",
+ "postgres-native-tls",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-window-state",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+]
+
+[[package]]
 name = "combine"
 version = "4.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3216,30 +3240,6 @@ dependencies = [
  "bytes",
  "fallible-iterator",
  "postgres-protocol",
-]
-
-[[package]]
-name = "postgress"
-version = "0.1.0"
-dependencies = [
- "bhtsne",
- "chrono",
- "env_logger",
- "keyring",
- "log",
- "native-tls",
- "postgres-native-tls",
- "rayon",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-window-state",
- "tempfile",
- "tokio",
- "tokio-postgres",
- "uuid",
 ]
 
 [[package]]

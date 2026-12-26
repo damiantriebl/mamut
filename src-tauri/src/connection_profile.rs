@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio_postgres::config::{ChannelBinding, Host, SslMode as PgSslMode};
 use tokio_postgres::Config;
 
-const APPLICATION_NAME: &str = "PostgressAdmin";
+const APPLICATION_NAME: &str = "Colmillo";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// El valor habitual es de dos horas: si un router corta la conexión durante una
 /// consulta larga, la pantalla esperaría todo ese tiempo.

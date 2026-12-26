@@ -63,7 +63,7 @@ mod tests {
 
     #[test]
     fn password_survives_a_restart() {
-        let service = format!("postgressadmin_test_{}", uuid::Uuid::new_v4());
+        let service = format!("colmillo_test_{}", uuid::Uuid::new_v4());
         let secret = "p@ss/w:rd#1 ñ";
         CredentialVault::new(&service).store("a", secret).unwrap();
 

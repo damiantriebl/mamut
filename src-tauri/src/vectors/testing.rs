@@ -16,8 +16,7 @@ pub struct Fixture {
 pub async fn connected(database: &str) -> Fixture {
     let server = std::env::var("TEST_VECTOR_URL").expect("definí TEST_VECTOR_URL, sin base");
     let dir = tempfile::tempdir().unwrap();
-    let app =
-        Connections::open(&dir.path().join("perfiles.json"), "PostgressAdmin-pruebas").unwrap();
+    let app = Connections::open(&dir.path().join("perfiles.json"), "Colmillo-pruebas").unwrap();
     app.connect(&ConnectionInput {
         connection_string: Some(format!("{server}/{database}?sslmode=disable")),
         ..Default::default()

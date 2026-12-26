@@ -72,7 +72,7 @@ impl Fixture {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let vault = format!("postgressadmin_test_{id}");
+        let vault = format!("colmillo_test_{id}");
         let app = Connections::open(&dir.path().join("conexiones.json"), &vault).unwrap();
         app.connect(&by_url()).await.unwrap();
         // Mayúsculas, espacio y comilla: si algo no cita bien, falla.

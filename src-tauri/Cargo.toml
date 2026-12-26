@@ -1,8 +1,8 @@
 [package]
-name = "postgress"
+name = "colmillo"
 version = "0.1.0"
 description = "Cliente de escritorio para PostgreSQL"
-authors = ["PostgressAdmin"]
+authors = ["Damian Triebl"]
 edition = "2021"
 license = "MIT"
 
@@ -12,7 +12,7 @@ license = "MIT"
 # The `_lib` suffix may seem redundant but it is necessary
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
-name = "postgress_lib"
+name = "colmillo_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
@@ -43,5 +43,5 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 
 # Sin optimizar, el mapa de 2.000 vectores tarda medio minuto en `tauri dev`; así, un segundo.
 # Tiene que ser el paquete entero: `bhtsne` es genérico y se compila acá adentro.
-[profile.dev.package.postgress]
+[profile.dev.package.colmillo]
 opt-level = 2

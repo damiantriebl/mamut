@@ -231,8 +231,8 @@ impl Operation {
             return result;
         }
         let end = match result {
-            Ok(_) => "RELEASE SAVEPOINT postgressadmin",
-            Err(_) => "ROLLBACK TO SAVEPOINT postgressadmin; RELEASE SAVEPOINT postgressadmin",
+            Ok(_) => "RELEASE SAVEPOINT colmillo",
+            Err(_) => "ROLLBACK TO SAVEPOINT colmillo; RELEASE SAVEPOINT colmillo",
         };
         match (self.session.batch_execute(end).await, result) {
             (Err(e), Ok(_)) => Err(describe_error(&e)),
@@ -302,7 +302,7 @@ impl Connection {
         let protected = self.in_transaction();
         if protected {
             session
-                .batch_execute("SAVEPOINT postgressadmin")
+                .batch_execute("SAVEPOINT colmillo")
                 .await
                 .map_err(|e| describe_error(&e))?;
         }
