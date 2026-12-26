@@ -1,5 +1,17 @@
 # Implementation Plan - Connection String Manager
 
+> **Estado real al 26/12/2026.** Las tareas sin marcar no están completas:
+>
+> | Tarea | Estado |
+> | --- | --- |
+> | 2 | Hecha con el Administrador de credenciales de Windows; el cifrado propio AES se quitó |
+> | 6 | Hay buscador, conexión con un clic, y favoritas y recientes primero. Faltan los atajos |
+> | 9 | Hay modo SSL y parámetros en la URL. Faltan certificados propios y tiempos configurables |
+> | 15 | Hay entornos con avisos y confirmaciones. Faltan plantillas y agrupar por entorno |
+> | 16 | Hay mensajes claros y reconexión. Falta un registro para auditoría |
+> | 17, 18 | Hay tests y uso con teclado. Faltan pruebas de rendimiento y una auditoría WCAG |
+> | 7, 8, 10, 11, 12, 13, 19 | Sin empezar |
+
 - [x] 1. Set up core data structures and types
 
 
@@ -124,7 +136,7 @@
   - Implement automatic pool cleanup and resource management
   - _Requirements: 5.1, 5.2_
 
-- [ ] 14. Integrate with existing query tool
+- [x] 14. Integrate with existing query tool
   - Modify existing ConnectionManager to use new profile system
   - Add profile selection to query editor interface
   - Implement separate query history per connection profile

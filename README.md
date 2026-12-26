@@ -1,121 +1,125 @@
-PostgressAdmin
+# PostgressAdmin
 
-Desktop client to manage and test PostgreSQL connections. Built with Tauri + React + TypeScript (Vite) and a native Rust backend for secure operations (e.g., credential vault and health checks).
+Cliente de escritorio para PostgreSQL: guardás tus conexiones, recorrés la estructura, editás datos y
+ejecutás SQL. Está hecho con [Tauri 2](https://tauri.app), React y TypeScript, con el motor en Rust.
 
-# Requirements (Windows):
- - Node 18+ / PNPM or NPM
- - Rust + stable toolchain + Tauri dependencies
- - WebView2 Runtime
- - MSVC/Build Tools (see SETUP_WINDOWS.md)
+Se usa y se prueba en Windows. La interfaz está en español.
 
-```
-pnpm i           # or npm i
-pnpm tauri dev   # or npx tauri dev
-pnpm tauri build # build binary
-```
+## Qué hace
 
-Features
+**Conexiones**
+- Se cargan con una URL (`postgresql://…`) o campo por campo, y se pueden probar antes de guardar.
+- Una conexión guardada se abre con un clic, o sola al iniciar la aplicación.
+- Cada una tiene un entorno: desarrollo, pruebas, preproducción o producción. En producción hay un
+  aviso siempre visible y cada escritura pide confirmación.
+- Si el servidor corta la conexión por inactividad, se restablece antes de la siguiente consulta.
 
-Connection profiles: create/edit/select (host, port, DB, user).
+**Estructura**
+- Tablas, columnas, claves, índices, vistas, funciones y procedimientos, con buscador y favoritas.
+- Crear y borrar índices.
 
-Native credential vault (Rust) for secure secret storage.
+**Datos**
+- Tablas paginadas, con filtros y orden que resuelve el servidor. Si una tarda, se puede cancelar.
+- Editar celdas, insertar y borrar filas en tablas con clave primaria.
+- Seguir una clave foránea hasta la fila relacionada.
+- `numeric`, `bigint`, fechas y JSON se muestran y se guardan sin perder precisión, y `NULL` se
+  distingue de un texto vacío.
 
-Connection health checks and basic pool metrics.
+**SQL**
+- Editor con resaltado que funciona sin internet. Ejecuta todo o solo lo seleccionado, y se puede
+  cancelar una consulta en curso.
+- Historial por conexión. Las consultas abiertas vuelven al entrar de nuevo.
+- Confirmación antes de `DROP`, `TRUNCATE`, y `UPDATE` o `DELETE` sin `WHERE`.
+- Transacciones con `BEGIN`: mientras hay una abierta se ve un aviso con Confirmar y Revertir.
 
-Test queries and safe CRUD test operations.
+**Archivos**
+- Exportar una tabla a CSV, JSON o SQL (solo datos, datos sin duplicar, o estructura y datos), y el
+  resultado de una consulta a CSV o JSON.
+- Importar un archivo SQL: se aplica entero o no se aplica nada, salvo que el archivo confirme cambios
+  por su cuenta.
 
-Error handling with recovery paths.
+Los atajos de teclado están en la aplicación, con <kbd>F1</kbd>.
 
-Additional design/implementation docs are in the repo:
-CONNECTION_PROFILE_STORE_IMPLEMENTATION.md, TASK_5_CONNECTION_HEALTH_IMPLEMENTATION.md,
-DATA_MODIFICATION_TEST.md, ERROR_HANDLING_IMPROVEMENTS.md, verify_credential_vault.md, etc.
+## Instalación
 
-Tech Stack
+Por ahora se compila desde el código. En Windows hace falta:
 
-UI: React + TypeScript (Vite)
+- [Node.js](https://nodejs.org) 24, o 22.22 en adelante, y [pnpm](https://pnpm.io) 10.
+- [Rust](https://rustup.rs) estable.
+- [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) con
+  «Desarrollo para el escritorio con C++». Si al compilar falta `link.exe`, es esto.
+- [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), que ya viene con Windows 11.
 
-Desktop shell: Tauri
-
-Native: Rust (connection services, vault, health checks)
-
-Styles: TailwindCSS
-
-Primary OS: Windows (see SETUP_WINDOWS.md)
-
-Requirements
-
-Node.js 18+ and pnpm (or npm/yarn)
-
-Rust (stable) + cargo
-
-Tauri deps on Windows: WebView2 Runtime, MSVC/Build Tools
-
-Setup
-
-Clone repo:
-
+```sh
 git clone https://github.com/damiantriebl/postgressAdmin
 cd postgressAdmin
-
-
-Install dependencies:
-```
-pnpm i   # or npm i
-```
-
-Optional .env configuration:
-
-DATABASE_URL=postgres://user:pass@host:5432/dbname
-
-
-Install Windows dependencies (WebView2, Build Tools): see SETUP_WINDOWS.md
-
-Common Scripts
-```
-pnpm dev         # Frontend only (Vite)
-pnpm tauri dev   # Desktop app in dev mode
-pnpm tauri build # Build native binary
-```
-Development
-
-Frontend in src/ (React/TS)
-
-Native backend in src-tauri/ (Rust)
-
-Assets in public/
-
-Configs: vite.config.ts, tailwind.config.js, tsconfig*.json
-
-Run Locally
-pnpm tauri dev
-# Opens the desktop app, Rust backend logs in console
-
-Build
-
-```
+pnpm install
 pnpm tauri build
 ```
 
-# Binary output in src-tauri/target/release
+El ejecutable queda en `src-tauri/target/release/` y los instaladores en su carpeta `bundle/`. La
+primera compilación tarda varios minutos.
 
-Troubleshooting (Windows)
+## Desarrollo
 
-Missing toolchains / Build Tools: run MSVC/Build Tools installer (see vs_buildtools.exe and guide).
+```sh
+pnpm tauri dev    # la aplicación completa, con recarga al guardar
+pnpm typecheck
+pnpm test         # interfaz
+```
 
-WebView2: install Evergreen runtime (required by Tauri).
+`pnpm dev` abre solo la interfaz en un navegador: sirve para poco, porque sin el motor no hay
+conexión.
 
-dlltool / link.exe errors: check Rust profile, rustup, and MSVC in PATH; see SETUP_WINDOWS.md.
+| Carpeta | Contenido |
+| --- | --- |
+| `src/components/` | Pantallas, una carpeta por área |
+| `src/services/database.ts` | Todos los comandos que la interfaz le pide al motor |
+| `src-tauri/src/` | Motor: conexiones, consultas, exportación e importación |
+| `docs/historial/` | Documentos de versiones anteriores, sin vigencia |
 
-Roadmap
+### Tests del motor
 
-Query editor with history
+Los unitarios no necesitan nada. Desde `src-tauri/`:
 
-Profile export/import
+```sh
+cargo test --lib
+```
 
-Performance metrics per connection
+Los de integración usan un PostgreSQL real. Crean y borran sus propios esquemas, pero **apuntalos a una
+base descartable**, nunca a una con datos que te importen:
 
-Cross-platform support
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://usuario:clave@localhost:5432/base_de_prueba"
+cargo test --lib -- --include-ignored
+```
 
-License
+## Dónde quedan tus datos
 
-TBD
+Todo queda en tu equipo. La aplicación solo se conecta a los servidores que le indicás.
+
+| Qué | Dónde |
+| --- | --- |
+| Contraseñas de conexiones guardadas | Administrador de credenciales de Windows |
+| Conexiones guardadas, sin contraseña | `%APPDATA%\com.postgress.app\connection_profiles.json` |
+| Consultas abiertas, historial, favoritas y preferencias | Almacenamiento local de la aplicación, en `%LOCALAPPDATA%\com.postgress.app` |
+
+Las consultas abiertas y el historial se guardan sin cifrar. Las que parecen llevar una contraseña
+(`PASSWORD '…'` o una URL con clave) no se guardan.
+
+## Límites conocidos
+
+- Probado solo en Windows.
+- Una conexión a la vez, y todas las pestañas comparten la misma sesión: con una transacción abierta,
+  también entra en ella lo que edites en las tablas.
+- Muestra hasta 10.000 filas por consulta o página. Exportar una tabla no tiene ese tope. Una consulta
+  sin `LIMIT` se lee entera antes de recortarla: con millones de filas puede agotar la memoria.
+- La confirmación de escrituras en producción mira el texto de la consulta. Un `SELECT` que llama a una
+  función que modifica datos pasa como lectura.
+- No importa respaldos con `COPY … FROM stdin`, que es lo que `pg_dump` genera por defecto: hay que
+  crearlos con `--inserts`. Tampoco archivos con comandos de `psql`.
+- No maneja migraciones ni respaldos programados.
+
+## Licencia
+
+Todavía no tiene una licencia definida.

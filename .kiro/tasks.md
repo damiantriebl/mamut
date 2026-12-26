@@ -1,12 +1,21 @@
 # Implementation Plan - PostgreSQL Query Tool
 
+> **Estado real al 26/12/2026.** El motor y la interfaz se rehicieron, así que los nombres de
+> componentes y structs de abajo ya no coinciden con el código; lo que vale es qué hace la aplicación
+> (ver [README](../README.md)). Tres puntos figuran cumplidos pero se resolvieron de otra manera:
+>
+> - **2.3 y 14.1, conexión:** una sola conexión compartida que se restablece sola, sin pool.
+> - **14.1, streaming:** solo al exportar una tabla. Una consulta se lee entera y se muestran hasta
+>   10.000 filas.
+> - **10.2, accesibilidad:** los tests usan roles y nombres accesibles, pero no hay una auditoría WCAG.
+
 - [x] 1. Set up project structure and dependencies
   - Initialize Tauri project with React + TypeScript frontend
   - Configure PostgreSQL dependencies (tokio-postgres, sqlx)
   - Set up development environment with proper tooling
   - _Requirements: 5.1_
 
-- [ ] 2. Implement core database connection module
+- [x] 2. Implement core database connection module
   - [x] 2.1 Create DatabaseConnection struct and basic connection logic
     - Write Rust struct for managing PostgreSQL connections
     - Implement connect/disconnect methods with error handling
@@ -25,7 +34,7 @@
     - Create connection state management
     - _Requirements: 1.3, 1.4_
 
-- [ ] 3. Create query execution system
+- [x] 3. Create query execution system
   - [x] 3.1 Implement QueryExecutor with basic SQL execution
 
 
@@ -47,7 +56,7 @@
     - Implement basic SQL syntax validation
     - _Requirements: 2.2_
 
-- [ ] 4. Build schema inspection functionality
+- [x] 4. Build schema inspection functionality
   - [x] 4.1 Create SchemaInspector for database metadata
     - Write SchemaInspector struct with table discovery
     - Implement methods to get table information and row counts
@@ -60,7 +69,7 @@
     - Create table size and statistics collection
     - _Requirements: 3.3, 3.4_
 
-- [ ] 5. Create Tauri commands and API layer
+- [x] 5. Create Tauri commands and API layer
 
   - [x] 5.1 Implement database connection commands
     - Create Tauri commands for connect/disconnect operations
@@ -130,7 +139,7 @@
     - Create tab state persistence
     - _Requirements: 4.3_
 
-- [ ] 8. Add data export functionality
+- [x] 8. Add data export functionality
   - [x] 8.1 Implement CSV export
 
 
@@ -165,14 +174,14 @@
 
 - [x] 10. Add testing and quality assurance
 
-  - [ ] 10.1 Write unit tests for backend modules
+  - [x] 10.1 Write unit tests for backend modules
 
     - Create tests for DatabaseConnection with mock database
     - Add tests for QueryExecutor with various query types
     - Implement tests for SchemaInspector functionality
     - _Requirements: 5.1, 5.2, 5.3_
 
-  - [ ] 10.2 Add frontend component tests
+  - [x] 10.2 Add frontend component tests
 
     - Write tests for React components using React Testing Library
     - Add integration tests for Tauri command communication
