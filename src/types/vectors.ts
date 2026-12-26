@@ -43,6 +43,7 @@ export interface MapPoint {
   y: number;
   /** Clave primaria o, si la tabla no tiene, `tableoid` y `ctid`. `null` en vistas. */
   key: RowValues | null;
+  /** Hasta 200 caracteres; si el texto sigue, termina en "…". */
   label: string | null;
   color: CellValue;
 }
@@ -148,6 +149,8 @@ export interface VectorIndexes {
   options: IndexOption[];
   /** Por qué no se puede crear ninguno, o qué límite tiene la columna. */
   note: string | null;
+  /** De los vectores que cubriría un índice nuevo; `null` si no se puede saber. */
+  dimensions: number | null;
   suggested_lists: number;
 }
 
@@ -157,6 +160,8 @@ export interface CreateVectorIndex {
   method: IndexMethod;
   stored_as: VectorType;
   metric: Metric;
+  /** Las que informó `VectorIndexes`. */
+  dimensions: number;
   m: number | null;
   ef_construction: number | null;
   lists: number | null;
@@ -165,6 +170,8 @@ export interface CreateVectorIndex {
 }
 
 export interface IndexProgress {
+  /** Su nombre mientras se crea; `null` si todavía no figura entre los índices. */
+  index: string | null;
   /** En español, para mostrar tal cual. */
   phase: string;
   /** De 0 a 100; `null` si esta etapa no informa avance. */

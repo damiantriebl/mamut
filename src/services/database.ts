@@ -102,18 +102,20 @@ export const db = {
       request: { ...request, target: vectorRef(request.target) },
       runId,
     }),
-  searchVectors: (request: SearchRequest) =>
+  searchVectors: (request: SearchRequest, runId?: string) =>
     invoke<VectorSearch>("search_vectors", {
       request: { ...request, target: vectorRef(request.target) },
+      runId,
     }),
   vectorQuality: (target: VectorTarget, runId: string) =>
     invoke<VectorQuality>("get_vector_quality", { target: vectorRef(target), runId }),
-  vectorIndexes: (target: VectorTarget) =>
-    invoke<VectorIndexes>("get_vector_indexes", { target: vectorRef(target) }),
-  /** El SQL que ejecuta `createVectorIndex`, para mostrarlo antes. */
-  vectorIndexSql: (options: CreateVectorIndex) =>
+  vectorIndexes: (target: VectorTarget, runId: string) =>
+    invoke<VectorIndexes>("get_vector_indexes", { target: vectorRef(target), runId }),
+  /** El SQL con el que `createVectorIndex` crea el índice, para mostrarlo antes. */
+  vectorIndexSql: (options: CreateVectorIndex, runId: string) =>
     invoke<string>("get_vector_index_sql", {
       options: { ...options, target: vectorRef(options.target) },
+      runId,
     }),
   createVectorIndex: (options: CreateVectorIndex, runId: string) =>
     invoke<void>("create_vector_index", {
