@@ -47,7 +47,7 @@ function replaceText(editor: CodeEditor, text: string) {
   const range = editor.getModel()?.getFullModelRange();
   if (!range) return;
   editor.pushUndoStop();
-  editor.executeEdits("colmillo", [{ range, text, forceMoveMarkers: true }]);
+  editor.executeEdits("mamut", [{ range, text, forceMoveMarkers: true }]);
   editor.pushUndoStop();
 }
 

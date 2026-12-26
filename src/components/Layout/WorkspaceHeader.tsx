@@ -1,7 +1,6 @@
 import {
   AlertTriangle,
   Check,
-  Database,
   HelpCircle,
   LogOut,
   PanelLeft,
@@ -9,6 +8,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { EnvironmentBadge } from "@/components/EnvironmentBadge";
+import { MamutLogo } from "@/components/MamutLogo";
 import { Button } from "@/components/ui/button";
 import type { ConnectionStatus } from "@/types/connection";
 import { describeTarget } from "./connectionIdentity";
@@ -54,7 +54,7 @@ export function WorkspaceHeader({
         >
           {sidebarVisible ? <PanelLeftClose aria-hidden /> : <PanelLeft aria-hidden />}
         </Button>
-        <Database aria-hidden className="h-4 w-4 shrink-0 text-muted-foreground" />
+        <MamutLogo className="h-6 w-6" />
         <h1 className="min-w-0 truncate font-medium" title={target}>
           {profileName ?? target}
         </h1>

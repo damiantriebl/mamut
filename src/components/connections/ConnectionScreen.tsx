@@ -1,6 +1,7 @@
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useConfirm } from "@/components/ConfirmDialog";
+import { MamutLogo } from "@/components/MamutLogo";
 import { useToast } from "@/components/Toast";
 import { Button } from "@/components/ui/button";
 import { db } from "@/services/database";
@@ -144,7 +145,12 @@ export function ConnectionScreen({ onConnected, initialError = null }: Connectio
 
   return (
     <main className="flex h-full min-h-0 flex-col bg-background text-foreground">
-      <h1 className="sr-only">Conexiones</h1>
+      <header className="flex shrink-0 items-center gap-2 border-b px-3 py-2">
+        <MamutLogo className="h-8 w-8" />
+        <h1 className="text-lg font-semibold">
+          Mamut<span className="sr-only">: conexiones</span>
+        </h1>
+      </header>
       {initialError && initialError !== dismissed && (
         <ErrorNote message={initialError} className="m-3 mb-0">
           <Button

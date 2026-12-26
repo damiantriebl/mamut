@@ -279,7 +279,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let vault = format!("colmillo_test_{}", uuid::Uuid::new_v4());
+            let vault = format!("mamut_test_{}", uuid::Uuid::new_v4());
             let app = Connections::open(&dir.path().join("conexiones.json"), &vault).unwrap();
             Self { app, dir }
         }

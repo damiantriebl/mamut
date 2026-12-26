@@ -17,7 +17,7 @@ use connections::Connections;
 use tauri::Manager;
 
 /// Nombre con el que se guardan las contraseñas en el sistema.
-const VAULT_SERVICE: &str = "Colmillo";
+const VAULT_SERVICE: &str = "Mamut";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {

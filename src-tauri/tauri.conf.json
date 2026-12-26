@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Colmillo",
+  "productName": "Mamut",
   "version": "0.1.0",
-  "identifier": "io.github.damiantriebl.colmillo",
+  "identifier": "io.github.damiantriebl.mamut",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:5173",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Colmillo",
+        "title": "Mamut",
         "width": 1280,
         "height": 800,
         "minWidth": 960,
@@ -33,6 +33,11 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    }
   }
 }
