@@ -7,6 +7,7 @@ use super::{
 use crate::session::Purpose;
 use crate::simple_db::{fetch, query_text, Relation, SimpleDatabase};
 use crate::sql;
+use serde::Deserialize;
 use tokio_postgres::Client;
 
 const EXTENSION: &str = "SELECT e.extversion AS version, n.nspname AS schema
@@ -16,10 +17,21 @@ const EXTENSION: &str = "SELECT e.extversion AS version, n.nspname AS schema
 /// Un `bit(1)` es una bandera, no un vector. Desde acá se consideran huellas binarias.
 const MIN_BITS: i32 = 32;
 
-/// Filas que se miran para saber la dimensión de una columna que no la declara.
-const DIMENSION_SAMPLE: usize = 1000;
+/// Vectores que se miran para saber la dimensión de una columna que no la declara.
+const DIMENSION_SAMPLE: usize = 2000;
 
-fn columns_query(condition: &str) -> String {
+/// Bloques que se leen de una tabla grande para estimar algo de toda.
+const SAMPLE_BLOCKS: i64 = 500;
+
+/// Con la misma semilla, los mismos datos dan siempre las mismas filas.
+pub(super) const SEED: i32 = 42;
+
+/// Expresión que ordena las filas al azar, pero siempre igual.
+pub(super) fn shuffle(fields: &[String]) -> String {
+    format!("hashtextextended(ROW({})::text, {SEED})", fields.join(", "))
+}
+
+pub(super) fn columns_query(condition: &str) -> String {
     format!(
         "SELECT json_build_object('schema', n.nspname, 'name', c.relname) AS table,
                 a.attname AS column,
@@ -64,6 +76,31 @@ impl SimpleDatabase {
             Ok(VectorOverview { extension, columns })
         })
         .await
+    }
+}
+
+/// Lo que ocupa una tabla, con sus particiones.
+#[derive(Deserialize)]
+struct Extent {
+    blocks: i64,
+    /// Filas que habría si los bloques de hoy están tan llenos como cuando se juntaron las
+    /// estadísticas. `None` si nunca se juntaron, o si la tabla estaba vacía.
+    rows: Option<f64>,
+}
+
+impl Extent {
+    /// Qué parte de la tabla conviene leer, y cómo pedirla. Los bloques salen de toda la
+    /// tabla: los primeros suelen ser los más viejos y no parecerse al resto.
+    fn sampling(&self) -> (f64, String) {
+        if self.blocks <= SAMPLE_BLOCKS {
+            return (1.0, String::new());
+        }
+        let share = SAMPLE_BLOCKS as f64 / self.blocks as f64;
+        let clause = format!(
+            " TABLESAMPLE SYSTEM ({}) REPEATABLE ({SEED})",
+            share * 100.0
+        );
+        (share, clause)
     }
 }
 
@@ -155,38 +192,118 @@ impl Resolved {
         }
     }
 
-    /// Dimensión con la que se trabaja: la declarada o, si no hay, la más común entre las
-    /// primeras filas. `None` si no hay vectores.
+    /// Cuántas dimensiones tiene el vector de cada fila.
+    pub fn size(&self) -> String {
+        if self.column.kind == VectorType::Sparsevec && !self.is_at_least(1, 0) {
+            // Hasta la 1.0, `vector_dims` no acepta sparsevec: solo lo dice su texto.
+            return format!("split_part({}::text, '/', 2)::int", self.ident());
+        }
+        format!("{}({})", self.own("vector_dims"), self.ident())
+    }
+
+    /// La dimensión declarada o, si no hay, la más común en una muestra de toda la tabla.
+    /// `None` si no hay vectores.
     pub async fn dimensions(&self, client: &Client) -> Result<Option<i32>, String> {
         if self.column.dimensions.is_some() {
             return Ok(self.column.dimensions);
         }
+        let (table, column) = (self.table(), self.ident());
+        let mut samples = Vec::new();
+        if !self.is_view() {
+            let (_, sampling) = self.extent(client).await?.sampling();
+            let key: Vec<_> = self
+                .key_columns()
+                .iter()
+                .map(|c| sql::quote_ident(c))
+                .collect();
+            // Primero elige las filas y después lee los vectores, que Postgres guarda aparte
+            // cuando son grandes.
+            samples.push(format!(
+                "SELECT {column} FROM {table}{sampling} WHERE {column} IS NOT NULL ORDER BY {}",
+                shuffle(&key)
+            ));
+        }
+        // En la muestra puede no haber ninguno si casi todas las filas están en NULL.
+        samples.push(format!(
+            "SELECT {column} FROM {table} WHERE {column} IS NOT NULL"
+        ));
+        for sample in samples {
+            let query = format!(
+                "SELECT {} FROM ({sample} LIMIT {DIMENSION_SAMPLE}) s
+                 GROUP BY 1 ORDER BY count(*) DESC, 1 DESC LIMIT 1",
+                self.size()
+            );
+            let rows = query_text(client, &query).await?.rows;
+            let found = rows.into_iter().flatten().flatten().next();
+            if let Some(dimensions) = found.and_then(|n| n.parse().ok()) {
+                return Ok(Some(dimensions));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Cuántas filas tiene la tabla ahora, más o menos.
+    pub async fn rows(&self, client: &Client) -> Result<i64, String> {
+        let extent = self.extent(client).await?;
+        if let Some(rows) = extent.rows {
+            return Ok(rows as i64);
+        }
+        #[derive(Deserialize)]
+        struct Count {
+            rows: i64,
+        }
+        let (share, sampling) = extent.sampling();
+        let query = format!("SELECT count(*) AS rows FROM {}{sampling}", self.table());
+        let counts: Vec<Count> = fetch(client, &query).await?;
+        let rows = counts.first().map_or(0, |c| c.rows);
+        Ok((rows as f64 / share) as i64)
+    }
+
+    async fn extent(&self, client: &Client) -> Result<Extent, String> {
         let query = format!(
-            "SELECT {}(v) FROM (SELECT {} AS v FROM {} WHERE {} IS NOT NULL LIMIT {DIMENSION_SAMPLE}) s
-             GROUP BY 1 ORDER BY count(*) DESC, 1 DESC LIMIT 1",
-            self.own("vector_dims"),
-            self.ident(),
-            self.table(),
-            self.ident(),
+            "WITH own AS (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                          WHERE {})
+             SELECT coalesce(sum(p.blocks), 0)::bigint AS blocks,
+                    CASE WHEN bool_and(p.blocks = 0 OR (p.reltuples > 0 AND p.relpages > 0))
+                         THEN coalesce(sum(p.reltuples / nullif(p.relpages, 0) * p.blocks), 0)
+                    END AS rows
+             FROM (SELECT c.reltuples, c.relpages,
+                          coalesce(pg_relation_size(c.oid), 0)
+                              / current_setting('block_size')::int AS blocks
+                   FROM pg_class c
+                   WHERE c.oid IN (SELECT oid FROM own
+                                   UNION SELECT t.relid FROM own, pg_partition_tree(own.oid) t
+                                   WHERE t.isleaf)) p",
+            self.column.table.catalog_filter()
         );
-        let rows = query_text(client, &query).await?.rows;
-        Ok(rows
+        fetch(client, &query)
+            .await?
             .into_iter()
             .next()
-            .and_then(|row| row.into_iter().next().flatten())
-            .and_then(|n| n.parse().ok()))
+            .ok_or_else(|| "El servidor no devolvió datos.".to_string())
+    }
+
+    /// Si el usuario de la conexión puede leer la columna.
+    pub async fn is_readable(&self, client: &Client) -> Result<bool, String> {
+        let query = format!(
+            "SELECT 1 FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE {} AND a.attname = {} AND has_schema_privilege(n.oid, 'USAGE')
+               AND has_column_privilege(c.oid, a.attnum, 'SELECT')",
+            self.column.table.catalog_filter(),
+            sql::quote_literal(&self.column.column)
+        );
+        Ok(!query_text(client, &query).await?.rows.is_empty())
     }
 
     /// Condición que deja solo los vectores de esa dimensión. Si la columna la declara no
     /// hace falta, y si no, un índice parcial solo se usa con esta misma condición.
     pub fn dimension_filter(&self, dimensions: i32) -> Option<String> {
-        self.column.dimensions.is_none().then(|| {
-            format!(
-                "{}({}) = {dimensions}",
-                self.own("vector_dims"),
-                self.ident()
-            )
-        })
+        self.column
+            .dimensions
+            .is_none()
+            .then(|| format!("{} = {dimensions}", self.size()))
     }
 }
 

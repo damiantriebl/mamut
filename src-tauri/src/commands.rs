@@ -254,8 +254,9 @@ pub async fn get_vector_map(
 pub async fn search_vectors(
     app: App<'_>,
     request: SearchRequest,
+    run_id: Option<String>,
 ) -> Result<VectorSearch, String> {
-    app.db.search_vectors(&request).await
+    app.db.search_vectors(&request, run_id.as_deref()).await
 }
 
 #[tauri::command]
@@ -271,16 +272,18 @@ pub async fn get_vector_quality(
 pub async fn get_vector_indexes(
     app: App<'_>,
     target: VectorTarget,
+    run_id: Option<String>,
 ) -> Result<VectorIndexes, String> {
-    app.db.vector_indexes(&target).await
+    app.db.vector_indexes(&target, run_id.as_deref()).await
 }
 
 #[tauri::command]
 pub async fn get_vector_index_sql(
     app: App<'_>,
     options: CreateVectorIndex,
+    run_id: Option<String>,
 ) -> Result<String, String> {
-    app.db.vector_index_sql(&options).await
+    app.db.vector_index_sql(&options, run_id.as_deref()).await
 }
 
 #[tauri::command]

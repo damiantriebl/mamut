@@ -167,6 +167,7 @@ pub struct MapPoint {
     pub y: f32,
     /// `None` en vistas: no hay cómo volver a encontrar la fila.
     pub key: Option<RowKey>,
+    /// Hasta 200 caracteres; si el texto sigue, termina en "…".
     pub label: Option<String>,
     pub color: Value,
 }
@@ -352,6 +353,9 @@ pub struct VectorIndexes {
     pub options: Vec<IndexOption>,
     /// Por qué no se puede crear ninguno, o qué límite tiene la columna.
     pub note: Option<String>,
+    /// De cuántas dimensiones son los vectores que cubriría un índice nuevo. `None` si no se
+    /// puede saber.
+    pub dimensions: Option<i32>,
     /// Cantidad de listas para ivfflat según las filas que hay.
     pub suggested_lists: i32,
 }
@@ -363,6 +367,9 @@ pub struct CreateVectorIndex {
     pub method: IndexMethod,
     pub stored_as: VectorType,
     pub metric: Metric,
+    /// Las que informó `VectorIndexes`: se crea lo que se mostró, aunque hayan cambiado los
+    /// datos.
+    pub dimensions: i32,
     #[serde(default)]
     pub m: Option<i32>,
     #[serde(default)]
@@ -376,6 +383,8 @@ pub struct CreateVectorIndex {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IndexProgress {
+    /// Cómo se llama mientras tanto; `None` si todavía no se ve desde otras conexiones.
+    pub index: Option<String>,
     /// En español, para mostrar tal cual.
     pub phase: String,
     /// De 0 a 100; `None` si esta etapa no informa avance.

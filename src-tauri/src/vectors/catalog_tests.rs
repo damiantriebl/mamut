@@ -58,7 +58,13 @@ async fn works_when_the_extension_lives_in_another_schema_or_is_missing() {
     let test = connected("aparte").await;
     let overview = test.app.db.vector_columns().await.unwrap();
     assert_eq!(overview.extension.unwrap().schema, "extensions");
-    assert!(overview.columns[0].indexed);
+    let notes = overview
+        .columns
+        .iter()
+        // Otras pruebas crean a la vez su propia "notas" en un esquema temporal.
+        .find(|c| c.table.schema == "public" && c.table.name == "notas")
+        .unwrap();
+    assert!(notes.indexed);
     let notes = resolve(&test.app, "notas", "embedding").await;
     assert_eq!(
         notes.operator(Metric::Cosine),
@@ -98,6 +104,27 @@ async fn knows_the_working_dimension_and_how_to_find_a_row() {
             .unwrap();
         assert_eq!(found, dimensions, "{table}");
         assert_eq!(resolved.key_columns(), key, "{table}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "necesita TEST_VECTOR_URL"]
+async fn measures_a_sparse_vector_also_before_version_1() {
+    let test = connected("vectores").await;
+    let mut resolved = resolve(&test.app, "ralas", "embedding").await;
+    resolved.column.dimensions = None;
+    for (version, uses_function) in [("1.0.0", true), ("0.8.0", false)] {
+        resolved.extension.version = version.to_string();
+        assert_eq!(resolved.size().contains("vector_dims"), uses_function);
+        let found = test
+            .app
+            .db
+            .operate(Purpose::Read, async |client| {
+                resolved.dimensions(client).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(found, Some(1000), "{version}");
     }
 }
 
