@@ -1,4 +1,5 @@
 import type { CellValue } from "@/types/database";
+import { cellContent } from "./cellContent";
 
 export const ROW_HEIGHT = 28;
 export const HEADER_HEIGHT = 40;
@@ -67,7 +68,7 @@ export function initialWidth(
   // Al nombre se le suma el lugar de los íconos de clave y de orden.
   let longest = Math.max(name.length + 5, type?.length ?? 0);
   for (const row of rows.slice(0, SAMPLE)) {
-    longest = Math.max(longest, String(row[column]).length);
+    longest = Math.max(longest, String(cellContent(row, column, type)).length);
   }
   return Math.round(Math.min(MAX_INITIAL_WIDTH, longest * CHAR_WIDTH + 18));
 }

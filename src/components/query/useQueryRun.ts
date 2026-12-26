@@ -4,7 +4,7 @@ import { useWriteGuard } from "@/hooks/useWriteGuard";
 import { db } from "@/services/database";
 import type { Environment } from "@/types/connection";
 import type { QueryResult } from "@/types/database";
-import { errorToString } from "@/utils/error";
+import { errorToString, isCancellation } from "@/utils/error";
 import { plural } from "@/utils/format";
 
 export type Outcome =
@@ -102,7 +102,7 @@ export function useQueryRun({ environment, onStart, onExecuted }: QueryRunOption
       return { kind: "result", result: await db.execute(sql, id) };
     } catch (error) {
       const message = errorToString(error);
-      return { kind: message.startsWith("Consulta cancelada") ? "cancelled" : "error", message };
+      return { kind: isCancellation(message) ? "cancelled" : "error", message };
     }
   };
 

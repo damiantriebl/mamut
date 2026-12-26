@@ -11,6 +11,7 @@ import { TreeItem } from "./TreeItem";
 import type { useFavorites } from "./useFavorites";
 import { tableKey, type Loaded } from "./useLoad";
 import type { OpenNodes } from "./useOpenNodes";
+import { describeVectors, vectorActions, VectorMark, vectorsOf, type VectorsByTable } from "./vectors";
 
 interface TablesSectionProps {
   loaded: Loaded<TableInfo[]>;
@@ -18,6 +19,7 @@ interface TablesSectionProps {
   nodes: OpenNodes;
   favorites: ReturnType<typeof useFavorites>;
   loaders: TableLoaders;
+  vectors: VectorsByTable;
   actions: ExplorerActions;
 }
 
@@ -29,6 +31,7 @@ export function TablesSection({
   nodes,
   favorites: { isFavorite, toggleFavorite },
   loaders,
+  vectors,
   actions,
 }: TablesSectionProps) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
@@ -49,6 +52,7 @@ export function TablesSection({
     const key = tableKey(table);
     const favorite = isFavorite(table);
     const rows = table.row_count;
+    const vectorColumns = vectorsOf(vectors, table);
     const Icon = favorite ? Star : Table2;
     return (
       <TreeItem
@@ -57,6 +61,7 @@ export function TablesSection({
         label={[
           showSchema ? `${table.schema}.${table.name}` : table.name,
           rows !== null && `unas ${plural(rows, "fila")}`,
+          vectorColumns.length > 0 && "con vectores",
         ]
           .filter(Boolean)
           .join(", ")}
@@ -64,7 +69,7 @@ export function TablesSection({
           rows === null
             ? "Sin estimación de filas: la tabla nunca se analizó"
             : `Unas ${plural(rows, "fila")}, según la última estimación`
-        }`}
+        }${vectorColumns.length > 0 ? `\n${describeVectors(vectorColumns)}` : ""}`}
         icon={
           <Icon
             className={`h-3.5 w-3.5 shrink-0 text-muted-foreground ${favorite ? "fill-current" : ""}`}
@@ -76,6 +81,7 @@ export function TablesSection({
               {showSchema && <span className="text-muted-foreground">{table.schema}.</span>}
               {table.name}
             </span>
+            {vectorColumns.length > 0 && <VectorMark />}
             <span className="ml-auto shrink-0 text-xs tabular-nums text-muted-foreground">
               {rows === null ? "—" : `~${formatNumber(rows)}`}
             </span>
@@ -91,6 +97,7 @@ export function TablesSection({
             icon: Table2,
             onSelect: () => actions.openTable(table, { isView: false }),
           },
+          ...vectorActions(table, vectorColumns, actions),
           {
             label: "Nueva consulta",
             icon: FileCode2,
@@ -106,7 +113,13 @@ export function TablesSection({
           },
         ]}
       >
-        <TableDetails table={table} level={level + 1} loaders={loaders} actions={actions} />
+        <TableDetails
+          table={table}
+          level={level + 1}
+          loaders={loaders}
+          vectors={vectorColumns}
+          actions={actions}
+        />
       </TreeItem>
     );
   };

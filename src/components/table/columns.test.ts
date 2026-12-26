@@ -90,6 +90,13 @@ it("validateDraft avisa lo que se puede saber sin la base", () => {
   expect(validateDraft(column("n", "int4", { is_nullable: false }), null)).toMatch(/no admite NULL/);
   expect(validateDraft(column("j", "json"), "{")).toMatch(/JSON/);
   expect(validateDraft(column("j", "json"), "{}")).toBeNull();
+
+  const vector = column("v", "vector", { data_type: "extensions.vector(3)" });
+  expect(validateDraft(vector, "[1,2,3]")).toBeNull();
+  expect(validateDraft(vector, "[1,2]")).toMatch(/tiene 2 dimensiones y la columna.* de 3/);
+  expect(validateDraft(vector, "1,2,3")).toMatch(/No es un vector/);
+  expect(validateDraft(vector, "")).toMatch(/elegí NULL/);
+  expect(validateDraft(vector, null)).toBeNull();
 });
 
 it("isWritable e isRequired", () => {

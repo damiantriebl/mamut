@@ -10,6 +10,7 @@ mod integration_tests;
 mod session;
 mod simple_db;
 mod sql;
+mod vectors;
 
 use chosen_files::ChosenFiles;
 use connections::Connections;
@@ -61,6 +62,15 @@ pub fn run() {
             commands::export_table,
             commands::export_result,
             commands::import_sql,
+            commands::get_vector_columns,
+            commands::get_vector_map,
+            commands::search_vectors,
+            commands::get_vector_quality,
+            commands::get_vector_indexes,
+            commands::get_vector_index_sql,
+            commands::create_vector_index,
+            commands::get_vector_index_progress,
+            commands::measure_vector_recall,
         ])
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar la aplicación");

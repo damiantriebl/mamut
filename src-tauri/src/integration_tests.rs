@@ -447,6 +447,19 @@ needs_database! {
         assert!(f.app.db.get_statistics().await.unwrap().table_count >= 3);
     }
 
+    async fn columns_included_in_the_primary_key_are_not_part_of_it(f) {
+        f.sql("CREATE TABLE {s}.t (id int, extra json, PRIMARY KEY (id) INCLUDE (extra));
+               INSERT INTO {s}.t VALUES (2, '{}'), (1, '{}')").await;
+        let metadata = f.app.db.get_table_metadata(&f.table("t")).await.unwrap();
+        let key: Vec<_> = metadata.columns.iter().filter(|c| c.is_primary_key).map(|c| &c.name).collect();
+        assert_eq!(key, ["id"]);
+        // `json` no se puede comparar: ordenar o buscar por esa columna falla.
+        let page = f.browse(json!({ "table": "t" })).await.unwrap();
+        assert_eq!(page.rows.len(), 2);
+        f.app.db.delete_row(&f.table("t"), &object(json!({ "id": 1 }))).await.unwrap();
+        assert_eq!(f.sql("SELECT id FROM {s}.t").await.rows, [[json!(2)]]);
+    }
+
     async fn creates_and_drops_indexes(f) {
         create_everything_table(&f).await;
         let mut options = CreateIndexOptions {
@@ -1050,6 +1063,27 @@ needs_database! {
         f.sql("ROLLBACK").await;
         other.disconnect();
         assert_eq!(f.sql("SELECT 1").await.rows, [[json!(1)]]);
+    }
+
+    async fn a_query_that_ends_despite_the_cancel_keeps_its_types(f) {
+        f.sql("CREATE TABLE {s}.t (id int); INSERT INTO {s}.t VALUES (7)").await;
+        let other = f.other_app().await;
+        for _ in 0..5 {
+            other.db.execute_query(&f.with_schema("BEGIN; LOCK TABLE {s}.t"), None).await.unwrap();
+            let (result, cancelled) = tokio::join!(f.run("SELECT * FROM {s}.t", "a"), async {
+                pause(300).await;
+                // El corte frena la preparación, y enseguida la tabla queda libre.
+                let (cancelled, ()) = tokio::join!(f.app.db.cancel_query("a"), async {
+                    pause(100).await;
+                    other.db.execute_query("ROLLBACK", None).await.unwrap();
+                });
+                cancelled
+            });
+            if let Ok(result) = result {
+                assert_eq!((result.column_types, result.rows), (vec!["int4".to_string()], vec![vec![json!(7)]]));
+            }
+            cancelled.ok();
+        }
     }
 
     async fn what_was_waiting_never_runs_on_another_connection(f) {

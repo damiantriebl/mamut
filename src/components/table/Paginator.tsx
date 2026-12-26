@@ -13,6 +13,9 @@ import { ALL_ROWS, PAGE_SIZES } from "./useTableData";
 interface PaginatorProps {
   page: number;
   pageSize: number;
+  maxPageSize: number;
+  /** Por qué el máximo es ese, si no es el de siempre. */
+  limitReason: string | null;
   totalRows: number;
   /** Filas que se están viendo, para no contar de más en la última página. */
   first: number;
@@ -24,6 +27,8 @@ interface PaginatorProps {
 export function Paginator({
   page,
   pageSize,
+  maxPageSize,
+  limitReason,
   totalRows,
   first,
   last,
@@ -50,6 +55,7 @@ export function Paginator({
           Son demasiadas para verlas juntas: van de a {formatNumber(ALL_ROWS)} por página.
         </span>
       )}
+      {limitReason && totalRows > maxPageSize && <span>{limitReason}</span>}
       <div className="ml-auto flex items-center gap-2">
         <span aria-hidden>Filas por página</span>
         <Select value={String(pageSize)} onValueChange={(size) => onPageSize(Number(size))}>
@@ -57,9 +63,9 @@ export function Paginator({
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            {PAGE_SIZES.map((size) => (
+            {PAGE_SIZES.filter((size) => size <= maxPageSize).map((size) => (
               <SelectItem key={size} value={String(size)} className="text-xs">
-                {size === ALL_ROWS ? "Todas" : size}
+                {size === ALL_ROWS ? "Todas" : formatNumber(size)}
               </SelectItem>
             ))}
           </SelectContent>

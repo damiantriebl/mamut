@@ -6,6 +6,7 @@ use crate::connections::{ConnectionInput, ConnectionStatus, ConnectionTest, Conn
 use crate::export::{self, ExportOptions, ExportSummary, Format, ImportSummary};
 use crate::simple_db::*;
 use crate::sql::{self, QueryAnalysis};
+use crate::vectors::*;
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use tauri::{State, Window};
@@ -229,4 +230,84 @@ pub async fn import_sql(
     let summary = app.db.import_sql(file.path()).await?;
     file.complete();
     Ok(summary)
+}
+
+// ----- Vectores -----
+
+#[tauri::command]
+pub async fn get_vector_columns(
+    app: App<'_>,
+) -> Result<VectorOverview, String> {
+    app.db.vector_columns().await
+}
+
+#[tauri::command]
+pub async fn get_vector_map(
+    app: App<'_>,
+    request: MapRequest,
+    run_id: Option<String>,
+) -> Result<VectorMap, String> {
+    app.db.vector_map(&request, run_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn search_vectors(
+    app: App<'_>,
+    request: SearchRequest,
+    run_id: Option<String>,
+) -> Result<VectorSearch, String> {
+    app.db.search_vectors(&request, run_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn get_vector_quality(
+    app: App<'_>,
+    target: VectorTarget,
+    run_id: Option<String>,
+) -> Result<VectorQuality, String> {
+    app.db.vector_quality(&target, run_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn get_vector_indexes(
+    app: App<'_>,
+    target: VectorTarget,
+    run_id: Option<String>,
+) -> Result<VectorIndexes, String> {
+    app.db.vector_indexes(&target, run_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn get_vector_index_sql(
+    app: App<'_>,
+    options: CreateVectorIndex,
+    run_id: Option<String>,
+) -> Result<String, String> {
+    app.db.vector_index_sql(&options, run_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn create_vector_index(
+    app: App<'_>,
+    options: CreateVectorIndex,
+    run_id: Option<String>,
+) -> Result<(), String> {
+    app.db.create_vector_index(&options, run_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn get_vector_index_progress(
+    app: App<'_>,
+    target: VectorTarget,
+) -> Result<Option<IndexProgress>, String> {
+    app.db.vector_index_progress(&target).await
+}
+
+#[tauri::command]
+pub async fn measure_vector_recall(
+    app: App<'_>,
+    request: RecallRequest,
+    run_id: Option<String>,
+) -> Result<RecallReport, String> {
+    app.db.vector_recall(&request, run_id.as_deref()).await
 }

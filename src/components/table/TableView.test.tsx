@@ -56,6 +56,7 @@ async function open(props: Partial<TableViewProps> = {}) {
     active: true,
     refreshKey: 0,
     onOpenTable,
+    onOpenVectors: vi.fn(),
     ...props,
   };
   const view = renderApp(<TableView {...all} />);
@@ -731,6 +732,137 @@ describe("TableView: insertar", () => {
     expect(db.insertRow).not.toHaveBeenCalled();
     await user.click(within(confirm).getByRole("button", { name: "Insertar" }));
     await waitFor(() => expect(db.insertRow).toHaveBeenCalled());
+  });
+});
+
+describe("TableView: vectores", () => {
+  const embedding = column("embedding", "vector", { data_type: "vector(3)" });
+  const documentos: TableMetadata = {
+    columns: [primaryKey(), column("titulo", "text"), embedding],
+    foreign_keys: [],
+  };
+  const rows = [[1, "uno", "[1,2,3]"]];
+  const openDocuments = async (total = 20_000, props: Partial<TableViewProps> = {}) => {
+    vi.mocked(db.tableMetadata).mockResolvedValue(documentos);
+    vi.mocked(db.browse).mockResolvedValue(page(documentos, rows, { total }));
+    return open(props);
+  };
+
+  it("un botón lleva al análisis, y sin vectores no está", async () => {
+    const onOpenVectors = vi.fn();
+    const { user, unmount } = await openDocuments(1, { onOpenVectors });
+    await user.click(await screen.findByRole("button", { name: "Vectores" }));
+    expect(onOpenVectors).toHaveBeenCalledWith(clientes, "embedding");
+    unmount();
+
+    vi.mocked(db.tableMetadata).mockResolvedValue(metadata);
+    vi.mocked(db.browse).mockResolvedValue(page(metadata, [ana]));
+    await open();
+    expect(await screen.findByRole("button", { name: "Insertar" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Vectores" })).not.toBeInTheDocument();
+  });
+
+  it("con varias columnas deja elegir cuál", async () => {
+    const onOpenVectors = vi.fn();
+    vi.mocked(db.tableMetadata).mockResolvedValue({
+      ...documentos,
+      columns: [...documentos.columns, column("resumen", "halfvec")],
+    });
+    const { user } = await open({ onOpenVectors });
+    await user.click(await screen.findByRole("button", { name: "Vectores" }));
+    await user.click(await screen.findByRole("menuitem", { name: "resumen" }));
+    expect(onOpenVectors).toHaveBeenCalledWith(clientes, "resumen");
+  });
+
+  it("no pide «Todas» aunque sea lo guardado, lo dice, y en otra tabla vuelve a valer", async () => {
+    localStorage.setItem("table:pageSize", "10000");
+    const structure = deferred<TableMetadata>();
+    vi.mocked(db.browse).mockResolvedValue(page(documentos, rows, { total: 20_000, size: 1000 }));
+    vi.mocked(db.tableMetadata).mockReturnValue(structure.promise);
+    const { user, unmount } = renderApp(
+      <TableView
+        table={clientes}
+        isView={false}
+        initialFilters={[]}
+        environment="development"
+        active
+        refreshKey={0}
+        onOpenTable={vi.fn()}
+        onOpenVectors={vi.fn()}
+      />,
+    );
+    // Hasta saber si hay vectores no se piden diez mil filas.
+    await act(async () => {});
+    expect(db.browse).not.toHaveBeenCalled();
+    await act(async () => structure.resolve(documentos));
+    expect(vi.mocked(db.browse).mock.calls.map(([request]) => request.page_size)).toEqual([1000]);
+    expect(
+      await screen.findByText("Con vectores se ven hasta 1.000 filas por página."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Página 1 de 20")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("combobox", { name: "Filas por página" }));
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "50",
+      "100",
+      "250",
+      "1.000",
+    ]);
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByRole("button", { name: "Página siguiente" }));
+    expect(lastBrowse()).toMatchObject({ page: 2, page_size: 1000 });
+    expect(localStorage.getItem("table:pageSize")).toBe("10000");
+    unmount();
+
+    vi.mocked(db.tableMetadata).mockResolvedValue(metadata);
+    await open();
+    expect(lastBrowse().page_size).toBe(10_000);
+  });
+
+  it("si no se pudo leer la estructura, tampoco pide «Todas»", async () => {
+    localStorage.setItem("table:pageSize", "10000");
+    vi.mocked(db.browse).mockResolvedValue(page(metadata, [ana], { total: 20_000 }));
+    vi.mocked(db.tableMetadata).mockRejectedValue("sin permiso");
+    await open();
+    expect(lastBrowse().page_size).toBe(1000);
+    expect(screen.getByText(/Sin leer la estructura se ven hasta 1\.000/)).toBeInTheDocument();
+  });
+
+  it("con pocas filas no habla del límite", async () => {
+    await openDocuments(800);
+    await screen.findByRole("button", { name: "Vectores" });
+    expect(screen.queryByText(/se ven hasta/)).not.toBeInTheDocument();
+  });
+
+  it("al editar avisa antes de guardar si las dimensiones no coinciden", async () => {
+    vi.mocked(db.updateRow).mockResolvedValue([1, "uno", "[4,5,6]"]);
+    const { user } = await openDocuments();
+    await screen.findByRole("button", { name: "Borrar fila" });
+    await user.dblClick(cell(0, 2));
+    const input = within(editor()).getByLabelText("Valor de embedding");
+    expect(input).toHaveValue("[1,2,3]");
+    fireEvent.change(input, { target: { value: "[4,5]" } });
+    await user.click(within(editor()).getByRole("button", { name: "Guardar" }));
+    expect(within(editor()).getByRole("alert")).toHaveTextContent(
+      "Este vector tiene 2 dimensiones y la columna guarda vectores de 3.",
+    );
+    expect(db.updateRow).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "[4,5,6]" } });
+    await user.click(within(editor()).getByRole("button", { name: "Guardar" }));
+    expect(db.updateRow).toHaveBeenCalledWith(clientes, { id: 1 }, { embedding: "[4,5,6]" });
+    await waitFor(() => expect(cell(0, 2)).toHaveTextContent("3 d · [4, 5, 6]"));
+  });
+
+  it("al insertar marca el campo que no es un vector", async () => {
+    const { user } = await openDocuments();
+    await user.click(await screen.findByRole("button", { name: "Insertar" }));
+    const dialog = screen.getByRole("dialog");
+    await user.type(within(dialog).getByLabelText(/^id/), "2");
+    fireEvent.change(within(dialog).getByLabelText(/^embedding/), { target: { value: "1,2,3" } });
+    await user.click(within(dialog).getByRole("button", { name: "Insertar" }));
+    expect(within(dialog).getByText(/No es un vector/)).toBeInTheDocument();
+    expect(db.insertRow).not.toHaveBeenCalled();
   });
 });
 

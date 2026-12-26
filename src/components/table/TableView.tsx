@@ -14,8 +14,10 @@ import { db } from "@/services/database";
 import type { Environment } from "@/types/connection";
 import type { CellValue, Filter, TableRef } from "@/types/database";
 import { errorToString } from "@/utils/error";
-import { plural } from "@/utils/format";
+import { formatNumber, plural } from "@/utils/format";
+import { isVectorType } from "@/utils/vector";
 import { CellButton } from "./CellButton";
+import { cellContent } from "./cellContent";
 import { CellEditor } from "./CellEditor";
 import { CellText } from "./CellText";
 import { ColumnHint } from "./ColumnHint";
@@ -30,7 +32,7 @@ import { PanelError } from "./PanelError";
 import { describeValues, isSameKey, referencesFrom, rowKey, type Reference } from "./rowKey";
 import { TableToolbar } from "./TableToolbar";
 import { useCellEditing } from "./useCellEditing";
-import { useTableData } from "./useTableData";
+import { ALL_ROWS, MAX_VECTOR_ROWS, useTableData } from "./useTableData";
 import { useTableMetadata } from "./useTableMetadata";
 
 export interface TableViewProps {
@@ -47,6 +49,8 @@ export interface TableViewProps {
   refreshKey: number;
   /** Abre otra tabla ya filtrada, por ejemplo al seguir una clave foránea. */
   onOpenTable: (table: TableRef, filters: Filter[]) => void;
+  /** Abre el análisis de una columna de pgvector. */
+  onOpenVectors: (table: TableRef, column: string) => void;
 }
 
 export function TableView(props: TableViewProps) {
@@ -68,14 +72,21 @@ function TablePanel({
   active,
   refreshKey,
   onOpenTable,
+  onOpenVectors,
 }: TableViewProps) {
-  const data = useTableData(table, initialFilters, refreshKey, active);
-  const { request, loaded, replaceRow } = data;
   const {
     metadata,
     error: metadataError,
     reload: reloadMetadata,
   } = useTableMetadata(table, refreshKey);
+  const vectorColumns = (metadata?.columns ?? [])
+    .filter((c) => isVectorType(c.udt_name))
+    .map((c) => c.name);
+  // Si no se pudo saber qué columnas hay, puede haber vectores: se pide lo que siempre entra.
+  const isLimited = metadata ? vectorColumns.length > 0 : metadataError !== null;
+  const maxPageSize = isLimited ? MAX_VECTOR_ROWS : metadata ? ALL_ROWS : null;
+  const data = useTableData(table, initialFilters, refreshKey, active, maxPageSize);
+  const { request, loaded, replaceRow } = data;
   const guard = useWriteGuard(environment);
   const { addToast } = useToast();
   const gridArea = useRef<HTMLDivElement>(null);
@@ -225,7 +236,10 @@ function TablePanel({
     if (!isEditing && references.length === 0) return undefined;
     return (
       <>
-        <CellText value={value} alignRight={isNumeric(columnTypes[column], value)} />
+        <CellText
+          value={cellContent(rows[row], column, columnTypes[column])}
+          alignRight={isNumeric(columnTypes[column], value)}
+        />
         {references.map((reference) => (
           <CellButton
             key={reference.foreignKey.name}
@@ -263,6 +277,8 @@ function TablePanel({
         loading={data.loading}
         addingFilter={addingFilter}
         canInsert={canWrite}
+        vectorColumns={vectorColumns}
+        onOpenVectors={(column) => onOpenVectors(table, column)}
         onToggleFilters={() => setAddingFilter((open) => !open)}
         onInsert={() => setInserting(true)}
         onExport={() => setExporting(true)}
@@ -350,6 +366,12 @@ function TablePanel({
         <Paginator
           page={request.page}
           pageSize={request.pageSize}
+          maxPageSize={maxPageSize ?? MAX_VECTOR_ROWS}
+          limitReason={
+            isLimited
+              ? `${metadata ? "Con vectores" : "Sin leer la estructura"} se ven hasta ${formatNumber(MAX_VECTOR_ROWS)} filas por página.`
+              : null
+          }
           totalRows={loaded.totalRows}
           first={firstRow + 1}
           last={rows.length === 0 ? 0 : firstRow + rows.length}

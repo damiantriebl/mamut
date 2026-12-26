@@ -32,7 +32,15 @@ keyring = "2.0"
 uuid = { version = "1.0", features = ["v4"] }
 log = "0.4"
 env_logger = "0.10"
+# El mapa de vectores.
+bhtsne = { version = "0.7", default-features = false }
+rayon = "1"
 
 [dev-dependencies]
 tempfile = "3.8"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+
+# Sin optimizar, el mapa de 2.000 vectores tarda medio minuto en `tauri dev`; así, un segundo.
+# Tiene que ser el paquete entero: `bhtsne` es genérico y se compila acá adentro.
+[profile.dev.package.postgress]
+opt-level = 2

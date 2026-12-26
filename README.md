@@ -25,6 +25,20 @@ Se usa y se prueba en Windows. La interfaz está en español.
 - `numeric`, `bigint`, fechas y JSON se muestran y se guardan sin perder precisión, y `NULL` se
   distingue de un texto vacío.
 
+**Vectores ([pgvector](https://github.com/pgvector/pgvector))**
+
+El explorador marca las tablas que tienen vectores. Desde ahí, o con el botón Vectores de la tabla, se
+abre una pestaña con tres vistas:
+- **Mapa:** dibuja hasta 5.000 filas para ver qué grupos hay, con el color y el texto de la columna que
+  elijas. Al elegir un punto muestra sus filas más parecidas, con la distancia real.
+- **Buscar:** las filas más parecidas a otra, o a un vector que pegues. Dice qué índice se usó, lo compara
+  con la búsqueda exacta y abre el SQL en el editor.
+- **Calidad e índices:** filas sin vector, en cero o repetidas, dimensiones mezcladas y si están
+  normalizados. Crea índices HNSW e IVFFlat mostrando el avance, y mide cuánto acierta cada uno.
+
+En las grillas, un vector se ve resumido (`1536 d · [0,012, …]`), y al abrirlo muestra su norma y sus
+componentes. Todo se calcula en tu equipo o en tu servidor: no se manda nada a otro servicio.
+
 **SQL**
 - Editor con resaltado que funciona sin internet. Ejecuta todo o solo lo seleccionado, y se puede
   cancelar una consulta en curso.
@@ -91,7 +105,16 @@ base descartable**, nunca a una con datos que te importen:
 
 ```powershell
 $env:TEST_DATABASE_URL = "postgresql://usuario:clave@localhost:5432/base_de_prueba"
-cargo test --lib -- --include-ignored
+cargo test --lib -- --include-ignored --skip vectors::
+```
+
+Los de vectores necesitan un servidor con pgvector 0.7 o posterior y tres bases: `vectores` y `aparte`,
+cargadas con los archivos de `src-tauri/src/vectors/test_data/`, y `sinext`, vacía. La dirección va sin el
+nombre de la base:
+
+```powershell
+$env:TEST_VECTOR_URL = "postgresql://usuario:clave@localhost:5432"
+cargo test --lib vectors:: -- --include-ignored
 ```
 
 ## Dónde quedan tus datos
@@ -121,6 +144,10 @@ token (`PASSWORD '…'`, `clave = '…'`, una URL con clave) no se guardan. Se d
   crearlos con `--inserts`. Tampoco archivos con comandos de `psql`.
 - El CSV lleva los valores tal como están en la base. Si un texto empieza con `=`, `+`, `-` o `@`, Excel
   puede tomarlo como fórmula: cuidado al abrir ahí datos que cargaron otras personas.
+- Vectores: probado con pgvector 1.0. Con versiones anteriores ofrece solo lo que cada una tiene, pero
+  eso está cubierto nada más que con tests unitarios. No genera embeddings ni busca a partir de una frase.
+- Con una transacción abierta en el editor se puede buscar por vectores, pero para el mapa, el análisis de
+  calidad y crear índices hay que cerrarla antes.
 - No maneja migraciones ni respaldos programados.
 
 ## Licencia
