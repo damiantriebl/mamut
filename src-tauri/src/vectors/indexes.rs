@@ -28,6 +28,9 @@ const MAX_LISTS: i32 = 32_768;
 /// Cuánto se espera para borrar un índice a medio crear que el servidor todavía usa.
 const DISCARD_ATTEMPTS: usize = 20;
 const DISCARD_AGAIN: Duration = Duration::from_millis(500);
+/// Cuánto se espera para borrarlo si otra sesión usa la tabla, y a que se corte después.
+const DROP_LIMIT: Duration = Duration::from_secs(10);
+const DROP_STOPS: Duration = Duration::from_secs(3);
 
 impl SimpleDatabase {
     pub async fn vector_indexes(
@@ -618,7 +621,7 @@ fn parameters(options: &CreateVectorIndex) -> Result<Vec<String>, String> {
 }
 
 /// Borra lo que dejó una creación que no terminó, si llegó a dejar algo.
-async fn discard(client: &Client, schema: &str, name: &str) -> Result<(), String> {
+async fn discard(session: &Session, schema: &str, name: &str) -> Result<(), String> {
     #[derive(Deserialize)]
     struct Unfinished {
         in_use: bool,
@@ -636,20 +639,31 @@ async fn discard(client: &Client, schema: &str, name: &str) -> Result<(), String
         index.catalog_filter()
     );
     for _ in 0..DISCARD_ATTEMPTS {
-        let found: Vec<Unfinished> = fetch(client, &find).await.map_err(|e| problem(&e))?;
+        let found: Vec<Unfinished> = fetch(session, &find).await.map_err(|e| problem(&e))?;
         match found.first() {
             None => return Ok(()),
             // El servidor todavía no terminó de cortar.
             Some(Unfinished { in_use: true }) => tokio::time::sleep(DISCARD_AGAIN).await,
             Some(_) => {
-                // Sin frenar las escrituras, igual que al crearlo, y sin esperar para
-                // siempre a una transacción larga.
+                // Sin frenar las escrituras, igual que al crearlo.
                 let drop = format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.quoted());
-                for step in ["SET lock_timeout = '10s'", &drop] {
-                    let done = client.batch_execute(step).await;
-                    done.map_err(|e| problem(&describe_error(&e)))?;
+                let drop = session.batch_execute(&drop);
+                tokio::pin!(drop);
+                // Una transacción larga lo haría esperar para siempre. El límite va acá y no en
+                // `lock_timeout`: con CONCURRENTLY no sirve `SET LOCAL`, y un `SET` le quedaría
+                // a quien use después la misma conexión de un pooler.
+                let mut done = tokio::time::timeout(DROP_LIMIT, &mut drop).await;
+                if done.is_err() {
+                    session.interrupt().await.map_err(|e| problem(&e))?;
+                    done = tokio::time::timeout(DROP_STOPS, &mut drop).await;
                 }
-                return Ok(());
+                return match done {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) if e.code() != Some(&SqlState::QUERY_CANCELED) => {
+                        Err(problem(&describe_error(&e)))
+                    }
+                    _ => Err(problem("Otra sesión está usando la tabla.")),
+                };
             }
         }
     }

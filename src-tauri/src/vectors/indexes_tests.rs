@@ -647,8 +647,10 @@ async fn says_so_if_what_was_left_cannot_be_deleted() {
     let holder = db.separate_client().await.unwrap();
     let hold = format!("BEGIN; LOCK TABLE {} IN SHARE MODE", table.quoted());
     holder.batch_execute(&hold).await.unwrap();
+    let started = Instant::now();
     let error = discard(&session, &scratch.schema, "sobra").await;
     let error = error.unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(20));
     assert!(
         error.contains("\"sobra\"") && error.contains("DROP INDEX"),
         "{error}"
@@ -658,6 +660,12 @@ async fn says_so_if_what_was_left_cannot_be_deleted() {
 
     discard(&session, &scratch.schema, "sobra").await.unwrap();
     assert!(scratch.indexes().await.is_empty());
+
+    // Detrás de un pooler, esta conexión la usa después otro cliente: tiene que quedar igual.
+    let changed = "SELECT name, setting FROM pg_settings WHERE source = 'session'
+                   AND name NOT IN ('DateStyle', 'IntervalStyle', 'extra_float_digits')";
+    let changed: Vec<serde_json::Value> = fetch(&session, changed).await.unwrap();
+    assert!(changed.is_empty(), "{changed:?}");
     scratch.finish().await;
 }
 
