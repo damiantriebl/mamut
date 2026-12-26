@@ -73,7 +73,9 @@ fn mask(sql: &str) -> Vec<u8> {
     while i < bytes.len() {
         let (end, fill) = match bytes[i] {
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                (find_from(bytes, b"\n", i).unwrap_or(bytes.len()), b' ')
+                // Para Postgres también termina con un retorno de carro solo.
+                let length = bytes[i..].iter().position(|b| matches!(b, b'\n' | b'\r'));
+                (length.map_or(bytes.len(), |length| i + length), b' ')
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 // Los comentarios de bloque de Postgres se pueden anidar.
@@ -139,19 +141,65 @@ fn mask(sql: &str) -> Vec<u8> {
     out
 }
 
-/// Palabras en mayúsculas de cada sentencia, sin textos ni comentarios.
-fn statement_words(sql: &str) -> Vec<Vec<String>> {
-    mask(sql)
-        .split(|b| *b == b';')
-        .map(|statement| {
-            statement
-                .split(|b| !is_ident_byte(*b))
-                .filter(|w| !w.is_empty())
-                .map(|w| String::from_utf8_lossy(w).to_uppercase())
-                .collect::<Vec<_>>()
-        })
-        .filter(|words| !words.is_empty())
-        .collect()
+/// Palabra en mayúsculas y cantidad de paréntesis que la encierran.
+struct Word {
+    text: String,
+    depth: usize,
+}
+
+impl PartialEq<&str> for Word {
+    fn eq(&self, text: &&str) -> bool {
+        self.text == *text
+    }
+}
+
+fn words(statement: &[u8]) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0;
+    for end in 0..=statement.len() {
+        let byte = statement.get(end).copied().unwrap_or(b' ');
+        if is_ident_byte(byte) {
+            continue;
+        }
+        if start < end {
+            let text = String::from_utf8_lossy(&statement[start..end]).to_uppercase();
+            words.push(Word { text, depth });
+        }
+        start = end + 1;
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    words
+}
+
+/// Palabras de cada sentencia, sin textos ni comentarios.
+fn statement_words(sql: &str) -> Vec<Vec<Word>> {
+    let mut statements: Vec<Vec<Word>> = Vec::new();
+    // El cuerpo `BEGIN ATOMIC ... END` de una función tiene sus propios `;`.
+    let mut inside_body = false;
+    for part in mask(sql).split(|b| *b == b';') {
+        let words = words(part);
+        let Some(first) = words.first() else { continue };
+        if inside_body {
+            inside_body = *first != "END";
+            statements
+                .last_mut()
+                .expect("la que abrió el cuerpo")
+                .extend(words);
+            continue;
+        }
+        inside_body = *first == "CREATE"
+            && words
+                .windows(2)
+                .position(|w| w[0] == "BEGIN" && w[1] == "ATOMIC")
+                .is_some_and(|i| words.get(i + 2).is_none_or(|w| *w != "END"));
+        statements.push(words);
+    }
+    statements
 }
 
 /// Cantidad de sentencias reales (no cuenta vacías ni comentarios sueltos).
@@ -164,15 +212,72 @@ pub fn transaction_after(sql: &str, already_open: bool) -> bool {
     statement_words(sql)
         .iter()
         .fold(already_open, |open, words| {
-            let second = words.get(1).map(String::as_str);
-            match words[0].as_str() {
+            let has = |text: &str| words.iter().any(|w| *w == text);
+            // COMMIT AND CHAIN cierra una y abre otra en el momento.
+            let chains = has("CHAIN") && !has("NO");
+            match words[0].text.as_str() {
                 "BEGIN" => true,
-                "START" if second == Some("TRANSACTION") => true,
-                "COMMIT" | "END" | "ABORT" => false,
-                "ROLLBACK" => open && words.iter().any(|w| w == "TO"),
+                "START" if has("TRANSACTION") => true,
+                "COMMIT" | "END" | "ABORT" => open && chains,
+                "ROLLBACK" => open && (has("TO") || chains),
+                "PREPARE" if words.get(1).is_some_and(|w| *w == "TRANSACTION") => false,
                 _ => open,
             }
         })
+}
+
+/// La transacción que ya estaba abierta termina con un pedido de confirmarla, y no
+/// con un ROLLBACK. Lo que venga después es de otra transacción.
+pub fn confirms_open_transaction(sql: &str) -> bool {
+    statement_words(sql)
+        .iter()
+        .find_map(|words| match words[0].text.as_str() {
+            "COMMIT" | "END" => Some(true),
+            "PREPARE" if words.get(1).is_some_and(|w| *w == "TRANSACTION") => Some(true),
+            "ROLLBACK" | "ABORT" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// Después de ejecutar `sql`, la sesión tiene ajustes, un rol o tablas temporales
+/// que se pierden al reconectar. No ve lo que cambie una función por dentro.
+pub fn customized_after(sql: &str, already: bool) -> bool {
+    statement_words(sql).iter().fold(already, |already, words| {
+        let next_is = |i: usize, options: &[&str]| {
+            words
+                .get(i)
+                .is_some_and(|w| options.contains(&w.text.as_str()))
+        };
+        const TEMPORARY: &[&str] = &["TEMP", "TEMPORARY"];
+        let changes = match words[0].text.as_str() {
+            "DISCARD" if next_is(1, &["ALL"]) => return false,
+            // Estos valen solo para la transacción.
+            "SET" => !next_is(1, &["LOCAL", "TRANSACTION", "CONSTRAINTS"]),
+            "CREATE" => {
+                let kind = words[1..]
+                    .iter()
+                    .position(|w| !["OR", "REPLACE", "LOCAL", "GLOBAL"].contains(&w.text.as_str()));
+                kind.is_some_and(|i| next_is(i + 1, TEMPORARY))
+                    || words.iter().any(|w| *w == "PG_TEMP")
+            }
+            "SELECT" | "WITH" => {
+                let into_temporary =
+                    (0..words.len()).any(|i| words[i] == "INTO" && next_is(i + 1, TEMPORARY));
+                // El tercer argumento dice si vale solo para la transacción.
+                let sets = words.iter().enumerate().any(|(i, word)| {
+                    *word == "SET_CONFIG"
+                        && !words[i + 1..]
+                            .iter()
+                            .take_while(|w| w.depth > word.depth)
+                            .any(|w| *w == "TRUE")
+                });
+                into_temporary || sets
+            }
+            _ => false,
+        };
+        already || changes
+    })
 }
 
 /// `COPY ... FROM stdin` necesita datos fuera del SQL y no se puede ejecutar así.
@@ -182,11 +287,37 @@ pub fn has_copy_from_stdin(sql: &str) -> bool {
     })
 }
 
+/// `COPY ... TO STDOUT` devuelve los datos por fuera del resultado de la consulta.
+pub fn has_copy_to_stdout(sql: &str) -> bool {
+    statement_words(sql).iter().any(|words| {
+        words[0] == "COPY"
+            && words
+                .windows(2)
+                .any(|w| w[0].depth == 0 && w[0] == "TO" && w[1] == "STDOUT")
+    })
+}
+
 /// El SQL confirma cambios por su cuenta.
 pub fn commits(sql: &str) -> bool {
     statement_words(sql)
         .iter()
         .any(|words| words[0] == "COMMIT" || words[0] == "END")
+}
+
+/// Un archivo que falla pudo dejar algo aplicado. Además de los COMMIT a la vista,
+/// una sentencia que va sola puede confirmar por dentro; acompañada no puede.
+pub fn may_apply_in_part(sql: &str) -> bool {
+    let commits_inside = match &statement_words(sql)[..] {
+        [only] => only[0] == "DO" || only[0] == "CALL" || only.iter().any(|w| *w == "CONCURRENTLY"),
+        _ => false,
+    };
+    commits_inside || commits(sql)
+}
+
+/// Deja la sesión como recién abierta. PostgreSQL solo lo acepta sin nada más al lado.
+pub fn discards_session(sql: &str) -> bool {
+    matches!(&statement_words(sql)[..], [only]
+        if only[0] == "DISCARD" && only.get(1).is_some_and(|w| *w == "ALL"))
 }
 
 /// `pg_dump` agrega líneas `\restrict` que son para `psql` y acá sobran. Otros
@@ -224,6 +355,25 @@ pub struct QueryAnalysis {
     pub warnings: Vec<String>,
 }
 
+/// Hay un UPDATE o DELETE sin su propio WHERE. El de una subconsulta no limita las
+/// filas que se modifican.
+fn affects_every_row(words: &[Word], verb: &str) -> bool {
+    words.iter().enumerate().any(|(i, word)| {
+        // FOR UPDATE, FOR NO KEY UPDATE y ON CONFLICT DO UPDATE no son sentencias. Lo
+        // que está dentro de un paréntesis anterior, como `GROUP BY key)`, no cuenta.
+        let is_clause = verb == "UPDATE"
+            && i > 0
+            && words[i - 1].depth == word.depth
+            && ["FOR", "KEY", "DO"].iter().any(|w| words[i - 1] == *w);
+        *word == verb
+            && !is_clause
+            && !words[i..]
+                .iter()
+                .take_while(|w| w.depth >= word.depth)
+                .any(|w| w.depth == word.depth && *w == "WHERE")
+    })
+}
+
 pub fn analyze(sql: &str) -> QueryAnalysis {
     let mut analysis = QueryAnalysis {
         query_type: String::new(),
@@ -232,10 +382,11 @@ pub fn analyze(sql: &str) -> QueryAnalysis {
         warnings: Vec::new(),
     };
     for words in statement_words(sql) {
+        let first = words[0].text.as_str();
         if analysis.query_type.is_empty() {
-            analysis.query_type = words[0].clone();
+            analysis.query_type = first.to_string();
         }
-        let has = |w: &str| words.iter().any(|x| x == w);
+        let has = |text: &str| words.iter().any(|w| *w == text);
         let mut warn = |message: &str| {
             analysis.is_destructive = true;
             if !analysis.warnings.iter().any(|w| w == message) {
@@ -243,18 +394,22 @@ pub fn analyze(sql: &str) -> QueryAnalysis {
             }
         };
 
-        // WITH y EXPLAIN ANALYZE pueden esconder una modificación adentro.
-        let explains = words[0] == "EXPLAIN";
-        let nested = words[0] == "WITH" || (explains && (has("ANALYZE") || has("ANALYSE")));
-        let runs = |w: &str| words[0] == w || (nested && has(w));
+        // WITH, EXPLAIN ANALYZE y CREATE TABLE ... AS WITH pueden esconder una
+        // modificación adentro.
+        let explains = first == "EXPLAIN";
+        let creates_from_with =
+            first == "CREATE" && words.windows(2).any(|w| w[0] == "AS" && w[1] == "WITH");
+        let nested = first == "WITH"
+            || creates_from_with
+            || (explains && (has("ANALYZE") || has("ANALYSE")));
 
-        if runs("DELETE") && !has("WHERE") {
+        if (nested || first == "DELETE") && affects_every_row(&words, "DELETE") {
             warn("DELETE sin WHERE: borra todas las filas de la tabla.");
         }
-        if runs("UPDATE") && !has("WHERE") {
+        if (nested || first == "UPDATE") && affects_every_row(&words, "UPDATE") {
             warn("UPDATE sin WHERE: modifica todas las filas de la tabla.");
         }
-        match words[0].as_str() {
+        match first {
             "TRUNCATE" => warn("TRUNCATE vacía la tabla por completo."),
             "DROP" => warn("DROP elimina el objeto y todo lo que contiene."),
             "ALTER" if has("DROP") => {
@@ -263,12 +418,16 @@ pub fn analyze(sql: &str) -> QueryAnalysis {
             _ => {}
         }
 
-        let read_only = match words[0].as_str() {
+        let read_only = match first {
             "SELECT" => !has("INTO"),
+            "COMMIT" | "ROLLBACK" if has("PREPARED") => false,
             "SHOW" | "VALUES" | "TABLE" | "SET" | "RESET" | "BEGIN" | "START" | "COMMIT"
             | "END" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" => true,
             "WITH" | "EXPLAIN" => {
-                !nested || !(has("INSERT") || has("UPDATE") || has("DELETE") || has("MERGE"))
+                const WRITES: &[&str] = &[
+                    "INSERT", "UPDATE", "DELETE", "MERGE", "INTO", "CREATE", "EXECUTE",
+                ];
+                !nested || !WRITES.iter().any(|w| has(w))
             }
             _ => false,
         };
@@ -320,6 +479,76 @@ mod tests {
         assert!(!analyze("SELECT 'DROP TABLE t'").is_destructive);
         assert!(!analyze("SELECT delete FROM t").is_destructive);
         assert!(!analyze("DELETE FROM t WHERE\"id\" = 1").is_destructive);
+        assert!(analyze("SELECT 1 -- nota\r; DROP TABLE t").is_destructive);
+    }
+
+    #[test]
+    fn a_where_inside_a_subquery_does_not_count() {
+        for all_rows in [
+            "UPDATE t SET a = (SELECT b FROM u WHERE u.id = 1)",
+            "DELETE FROM t USING (SELECT id FROM u WHERE id > 5) x",
+            "WITH x AS (SELECT 1 WHERE true) DELETE FROM t",
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x WHERE id = 1",
+        ] {
+            assert!(analyze(all_rows).is_destructive, "{all_rows}");
+        }
+        for some_rows in [
+            "UPDATE t SET a = (SELECT max(b) FROM u) WHERE id = 1",
+            "DELETE FROM t WHERE id IN (SELECT id FROM u)",
+            "WITH x AS (UPDATE t SET a = 1 WHERE id = 1 RETURNING *) SELECT * FROM x",
+            "WITH x AS (SELECT 1) UPDATE t SET a = 1 FROM x WHERE t.id = 1",
+            "WITH x AS (SELECT 1) SELECT * FROM t WHERE id = 1 FOR UPDATE",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x ON CONFLICT (id) DO UPDATE SET a = 1",
+        ] {
+            assert!(!analyze(some_rows).is_destructive, "{some_rows}");
+        }
+    }
+
+    #[test]
+    fn finds_the_statements_that_hide_a_total_delete() {
+        for all_rows in [
+            "WITH d AS (SELECT key FROM t GROUP BY key) DELETE FROM t",
+            "WITH d AS (SELECT id FROM t ORDER BY key) UPDATE t SET a = 1",
+            "CREATE TABLE copia AS WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+        ] {
+            assert!(analyze(all_rows).is_destructive, "{all_rows}");
+        }
+        for harmless in [
+            "CREATE TABLE t (id int REFERENCES u ON DELETE CASCADE ON UPDATE CASCADE)",
+            "CREATE TRIGGER x BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            "CREATE TABLE copia AS WITH d AS (SELECT 1) SELECT * FROM d",
+            "WITH x AS (SELECT 1) SELECT * FROM t FOR NO KEY UPDATE",
+        ] {
+            assert!(!analyze(harmless).is_destructive, "{harmless}");
+        }
+    }
+
+    #[test]
+    fn knows_what_a_failed_import_may_have_left_applied() {
+        for partial in [
+            "SELECT 1; COMMIT",
+            "DO $$ BEGIN COMMIT; END $$",
+            "CALL cargar()",
+            "CREATE INDEX CONCURRENTLY i ON t (a);",
+        ] {
+            assert!(may_apply_in_part(partial), "{partial}");
+        }
+        // Junto con otras sentencias, PostgreSQL no las deja confirmar por dentro.
+        for whole in ["INSERT INTO t VALUES (1)", "SELECT 1; DO $$ BEGIN END $$"] {
+            assert!(!may_apply_in_part(whole), "{whole}");
+        }
+    }
+
+    #[test]
+    fn the_body_of_a_sql_function_belongs_to_its_statement() {
+        let function = "CREATE FUNCTION f(a int) RETURNS int BEGIN ATOMIC
+            DELETE FROM t; SELECT CASE WHEN a > 1 THEN 1 END; END; SELECT 2";
+        assert_eq!(statement_count(function), 2);
+        assert!(transaction_after(function, true), "su END no cierra nada");
+        assert!(!commits(function));
+        assert!(!analyze(function).is_destructive);
+        let empty = "CREATE PROCEDURE f() BEGIN ATOMIC END; SELECT 2; COMMIT";
+        assert_eq!(statement_count(empty), 3);
     }
 
     #[test]
@@ -331,6 +560,11 @@ mod tests {
         assert!(analyze("INSERT INTO t VALUES (1)").is_write);
         assert!(analyze("CREATE TABLE t (id int)").is_write);
         assert!(analyze("SELECT * INTO nueva FROM t").is_write);
+        assert!(analyze("WITH x AS (SELECT 1) SELECT * INTO nueva FROM x").is_write);
+        assert!(analyze("EXPLAIN ANALYZE CREATE TABLE nueva AS SELECT 1").is_write);
+        assert!(analyze("COMMIT PREPARED 'x'").is_write);
+        assert!(analyze("ROLLBACK PREPARED 'x'").is_write);
+        assert!(!analyze("COMMIT").is_write);
     }
 
     #[test]
@@ -343,6 +577,70 @@ mod tests {
         ));
         assert!(transaction_after("ROLLBACK TO SAVEPOINT a", true));
         assert!(!transaction_after("ROLLBACK", true));
+        assert!(transaction_after("COMMIT AND CHAIN", true));
+        assert!(transaction_after("ROLLBACK AND CHAIN", true));
+        assert!(!transaction_after("COMMIT AND NO CHAIN", true));
+        assert!(!transaction_after("PREPARE TRANSACTION 'x'", true));
+    }
+
+    #[test]
+    fn tells_what_happens_to_the_open_transaction() {
+        for confirms in [
+            "COMMIT",
+            "end",
+            "SELECT 1; COMMIT",
+            "COMMIT; ROLLBACK",
+            "PREPARE TRANSACTION 'x'",
+        ] {
+            assert!(confirms_open_transaction(confirms), "{confirms}");
+        }
+        for does_not in [
+            "ROLLBACK",
+            "ROLLBACK; BEGIN; COMMIT",
+            "ROLLBACK TO a; COMMIT",
+            "ABORT; COMMIT",
+            "SELECT 'COMMIT'",
+            "PREPARE consulta AS SELECT 1",
+        ] {
+            assert!(!confirms_open_transaction(does_not), "{does_not}");
+        }
+    }
+
+    #[test]
+    fn knows_what_a_reconnection_would_lose() {
+        for changes in [
+            "SET search_path TO otro",
+            "set role ana",
+            "SET SESSION AUTHORIZATION ana",
+            "SET app.tenant = '5'",
+            "SELECT set_config('search_path', 'otro', false)",
+            "SELECT set_config('a.b', '1', false) WHERE true",
+            "CREATE TEMP TABLE t (id int)",
+            "CREATE LOCAL TEMPORARY TABLE t (id int)",
+            "CREATE OR REPLACE TEMP VIEW v AS SELECT 1",
+            "CREATE TABLE pg_temp.t (id int)",
+            "SELECT * INTO TEMP t FROM u",
+            "SELECT 1; SET search_path TO otro; SELECT 2",
+        ] {
+            assert!(customized_after(changes, false), "{changes}");
+        }
+        for does_not in [
+            "SELECT * FROM t",
+            "UPDATE t SET a = 1",
+            "SET LOCAL search_path TO otro",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET CONSTRAINTS ALL DEFERRED",
+            "SELECT set_config('a.b', '1', true)",
+            "CREATE TABLE temp (id int)",
+            "CREATE INDEX i ON temp (id)",
+            "INSERT INTO temp VALUES (1)",
+            "SELECT 'SET search_path'",
+        ] {
+            assert!(!customized_after(does_not, false), "{does_not}");
+            assert!(customized_after(does_not, true), "{does_not}");
+        }
+        assert!(!customized_after("DISCARD ALL", true));
+        assert!(customized_after("DISCARD PLANS", true));
     }
 
     #[test]

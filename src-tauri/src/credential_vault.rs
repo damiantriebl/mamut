@@ -4,6 +4,12 @@
 //! la clave de un cifrado adicional tendría que vivir en ese mismo lugar.
 
 use keyring::{Entry, Error};
+use std::sync::Mutex;
+
+/// Windows puede perder un cambio que ya dio por bueno si otro hilo usa el
+/// administrador al mismo tiempo, aunque sea para leer otra credencial. Todo va
+/// de a uno.
+static TURN: Mutex<()> = Mutex::new(());
 
 pub struct CredentialVault {
     service: String,
@@ -21,14 +27,16 @@ impl CredentialVault {
     }
 
     pub fn store(&self, profile_id: &str, password: &str) -> Result<(), String> {
-        self.entry(profile_id)?
-            .set_password(password)
-            .map_err(describe)
+        let entry = self.entry(profile_id)?;
+        let _turn = TURN.lock().unwrap();
+        entry.set_password(password).map_err(describe)
     }
 
     /// `None` si la conexión no tiene contraseña guardada.
     pub fn get(&self, profile_id: &str) -> Result<Option<String>, String> {
-        match self.entry(profile_id)?.get_password() {
+        let entry = self.entry(profile_id)?;
+        let _turn = TURN.lock().unwrap();
+        match entry.get_password() {
             Ok(password) => Ok(Some(password)),
             Err(Error::NoEntry) => Ok(None),
             Err(e) => Err(describe(e)),
@@ -36,7 +44,9 @@ impl CredentialVault {
     }
 
     pub fn delete(&self, profile_id: &str) -> Result<(), String> {
-        match self.entry(profile_id)?.delete_password() {
+        let entry = self.entry(profile_id)?;
+        let _turn = TURN.lock().unwrap();
+        match entry.delete_password() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
             Err(e) => Err(describe(e)),
         }

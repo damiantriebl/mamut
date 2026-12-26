@@ -1,15 +1,17 @@
 //! Comandos que llama la interfaz.
 
+use crate::chosen_files::{self, ChosenFiles};
 use crate::connection_profile::{ConnectionProfile, ProfileDetails};
 use crate::connections::{ConnectionInput, ConnectionStatus, ConnectionTest, Connections};
-use crate::export::{self, ExportOptions, ExportSummary, ImportSummary};
+use crate::export::{self, ExportOptions, ExportSummary, Format, ImportSummary};
 use crate::simple_db::*;
 use crate::sql::{self, QueryAnalysis};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
-use tauri::State;
+use tauri::{State, Window};
 
 type App<'a> = State<'a, Connections>;
+type Files<'a> = State<'a, ChosenFiles>;
 
 // ----- Conexiones -----
 
@@ -61,21 +63,29 @@ pub async fn auto_connect(app: App<'_>) -> Result<Option<ConnectionStatus>, Stri
 }
 
 #[tauri::command]
-pub async fn disconnect_database(app: App<'_>) -> Result<(), String> {
-    app.disconnect().await;
-    Ok(())
+pub fn disconnect_database(app: App) {
+    app.disconnect();
 }
 
 #[tauri::command]
-pub async fn get_connection_status(app: App<'_>) -> Result<ConnectionStatus, String> {
-    Ok(app.status().await)
+pub fn get_connection_status(app: App) -> ConnectionStatus {
+    app.status()
 }
 
 // ----- Consultas -----
 
 #[tauri::command]
-pub async fn execute_query(app: App<'_>, query: String) -> Result<QueryResult, String> {
-    app.db.execute_query(&query).await
+pub async fn execute_query(
+    app: App<'_>,
+    query: String,
+    run_id: Option<String>,
+) -> Result<QueryResult, String> {
+    app.db.execute_query(&query, run_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn cancel_query(app: App<'_>, run_id: String) -> Result<(), String> {
+    app.db.cancel_query(&run_id).await
 }
 
 #[tauri::command]
@@ -86,8 +96,12 @@ pub fn validate_query(query: String) -> QueryAnalysis {
 // ----- Datos de una tabla -----
 
 #[tauri::command]
-pub async fn browse_table(app: App<'_>, request: BrowseRequest) -> Result<QueryResult, String> {
-    app.db.browse_table(&request).await
+pub async fn browse_table(
+    app: App<'_>,
+    request: BrowseRequest,
+    run_id: Option<String>,
+) -> Result<QueryResult, String> {
+    app.db.browse_table(&request, run_id.as_deref()).await
 }
 
 #[tauri::command]
@@ -163,24 +177,56 @@ pub async fn drop_index(app: App<'_>, schema: String, name: String) -> Result<()
 // ----- Archivos -----
 
 #[tauri::command]
+pub async fn pick_export_path(
+    window: Window,
+    files: Files<'_>,
+    default_name: String,
+    format: Format,
+) -> Result<Option<String>, String> {
+    chosen_files::pick_export_path(&window, &files, &default_name, format).await
+}
+
+#[tauri::command]
+pub async fn pick_import_file(window: Window, files: Files<'_>) -> Result<Option<String>, String> {
+    chosen_files::pick_import_file(&window, &files).await
+}
+
+#[tauri::command]
 pub async fn export_table(
     app: App<'_>,
+    files: Files<'_>,
     table: TableRef,
     filters: Vec<Filter>,
-    options: ExportOptions,
+    mut options: ExportOptions,
 ) -> Result<ExportSummary, String> {
-    app.db.export_table(&table, &filters, &options).await
+    let file = files.exports.claim(&options.path)?;
+    options.path = file.path().to_path_buf();
+    let summary = app.db.export_table(&table, &filters, &options).await?;
+    file.complete();
+    Ok(summary)
 }
 
 #[tauri::command]
 pub async fn export_result(
+    files: Files<'_>,
     result: QueryResult,
-    options: ExportOptions,
+    mut options: ExportOptions,
 ) -> Result<ExportSummary, String> {
-    export::export_result(&result, &options)
+    let file = files.exports.claim(&options.path)?;
+    options.path = file.path().to_path_buf();
+    let summary = export::export_result(&result, &options)?;
+    file.complete();
+    Ok(summary)
 }
 
 #[tauri::command]
-pub async fn import_sql(app: App<'_>, path: PathBuf) -> Result<ImportSummary, String> {
-    app.db.import_sql(&path).await
+pub async fn import_sql(
+    app: App<'_>,
+    files: Files<'_>,
+    path: PathBuf,
+) -> Result<ImportSummary, String> {
+    let file = files.imports.claim(&path)?;
+    let summary = app.db.import_sql(file.path()).await?;
+    file.complete();
+    Ok(summary)
 }

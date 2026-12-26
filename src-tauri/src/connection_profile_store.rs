@@ -20,6 +20,15 @@ pub struct ConnectionProfileStore {
     profiles: Mutex<Vec<ConnectionProfile>>,
 }
 
+/// `None` si el archivo no se entiende.
+fn read(path: &Path) -> std::io::Result<Option<Vec<ConnectionProfile>>> {
+    let stored = serde_json::from_slice::<StoredProfiles>(&fs::read(path)?);
+    Ok(stored
+        .ok()
+        .filter(|s| s.version == VERSION)
+        .map(|s| s.profiles))
+}
+
 impl ConnectionProfileStore {
     /// Abre el archivo y carga lo que haya. Si está dañado lo aparta con otro
     /// nombre en lugar de pisarlo, para no perder las conexiones.
@@ -29,10 +38,10 @@ impl ConnectionProfileStore {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("No se pudo crear la carpeta de conexiones: {e}"))?;
         }
-        let profiles = match fs::read_to_string(&path) {
-            Ok(content) => match serde_json::from_str::<StoredProfiles>(&content) {
-                Ok(stored) if stored.version == VERSION => stored.profiles,
-                _ => {
+        let profiles = match read(&path) {
+            Ok(content) => match content {
+                Some(profiles) => profiles,
+                None => {
                     let aside = path.with_extension(format!(
                         "ilegible-{}.json",
                         Utc::now().format("%Y%m%d%H%M%S")
@@ -56,9 +65,18 @@ impl ConnectionProfileStore {
         })
     }
 
+    /// Lo que dice el archivo: otra ventana de la aplicación pudo cambiarlo. La memoria
+    /// es para cuando no se puede leer.
+    fn latest(&self, remembered: &[ConnectionProfile]) -> Vec<ConnectionProfile> {
+        match read(&self.path) {
+            Ok(Some(profiles)) => profiles,
+            _ => remembered.to_vec(),
+        }
+    }
+
     /// Favoritas primero y después las usadas más recientemente.
     pub fn list(&self) -> Vec<ConnectionProfile> {
-        let mut profiles = self.profiles.lock().unwrap().clone();
+        let mut profiles = self.latest(&self.profiles.lock().unwrap());
         profiles.sort_by(|a, b| {
             b.is_favorite
                 .cmp(&a.is_favorite)
@@ -69,12 +87,9 @@ impl ConnectionProfileStore {
     }
 
     pub fn get(&self, id: &str) -> Result<ConnectionProfile, String> {
-        self.profiles
-            .lock()
-            .unwrap()
-            .iter()
+        self.latest(&self.profiles.lock().unwrap())
+            .into_iter()
             .find(|p| p.id == id)
-            .cloned()
             .ok_or_else(|| "Esa conexión ya no existe.".to_string())
     }
 
@@ -123,7 +138,7 @@ impl ConnectionProfileStore {
         edit: impl FnOnce(&mut Vec<ConnectionProfile>) -> Result<T, String>,
     ) -> Result<T, String> {
         let mut current = self.profiles.lock().unwrap();
-        let mut next = current.clone();
+        let mut next = self.latest(&current);
         let result = edit(&mut next)?;
 
         let stored = StoredProfiles {
@@ -176,6 +191,27 @@ mod tests {
             .map(|p| p.name)
             .collect();
         assert_eq!(names, ["Dos", "Uno"]);
+    }
+
+    #[test]
+    fn two_open_windows_do_not_erase_each_other() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let one = ConnectionProfileStore::open(&path).unwrap();
+        let two = ConnectionProfileStore::open(&path).unwrap();
+        one.save(profile("Uno")).unwrap();
+        two.save(profile("Dos")).unwrap();
+        assert!(one.save(profile("dos")).is_err(), "el nombre ya se usó");
+        assert_eq!(ConnectionProfileStore::open(&path).unwrap().list().len(), 2);
+
+        // La clave se guarda aparte: con el servidor viejo en memoria, la nueva
+        // terminaría en el servidor equivocado.
+        let mut moved = one.save(profile("Tres")).unwrap();
+        assert!(two.get(&moved.id).is_ok());
+        moved.config.host = "servidor-nuevo".into();
+        one.save(moved.clone()).unwrap();
+        assert_eq!(two.get(&moved.id).unwrap().config.host, "servidor-nuevo");
+        assert_eq!(two.list().len(), 3);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+mod chosen_files;
 mod commands;
 mod connection_profile;
 mod connection_profile_store;
@@ -6,9 +7,11 @@ mod credential_vault;
 mod export;
 #[cfg(test)]
 mod integration_tests;
+mod session;
 mod simple_db;
 mod sql;
 
+use chosen_files::ChosenFiles;
 use connections::Connections;
 use tauri::Manager;
 
@@ -25,6 +28,7 @@ pub fn run() {
         .setup(|app| {
             let profiles = app.path().app_data_dir()?.join("connection_profiles.json");
             app.manage(Connections::open(&profiles, VAULT_SERVICE)?);
+            app.manage(ChosenFiles::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -38,6 +42,7 @@ pub fn run() {
             commands::disconnect_database,
             commands::get_connection_status,
             commands::execute_query,
+            commands::cancel_query,
             commands::validate_query,
             commands::browse_table,
             commands::update_row,
@@ -51,6 +56,8 @@ pub fn run() {
             commands::get_database_statistics,
             commands::create_index,
             commands::drop_index,
+            commands::pick_export_path,
+            commands::pick_import_file,
             commands::export_table,
             commands::export_result,
             commands::import_sql,

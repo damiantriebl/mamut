@@ -1,19 +1,19 @@
 //! Conexión activa: ejecuta consultas, navega tablas y edita filas.
 
+use crate::session::{Connection, Purpose, Run, Runs, Session};
 use crate::sql;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
-use tokio::sync::RwLock;
+use std::future::Future;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{types::Type, Client, Config, SimpleQueryMessage};
 
 /// Tope de filas que se mandan a la pantalla de una sola vez.
 pub const MAX_ROWS: usize = 10_000;
 /// Enteros más grandes pierden precisión en JavaScript y viajan como texto.
-const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryResult {
@@ -46,6 +46,14 @@ pub struct Pagination {
 }
 
 const NOT_CONNECTED: &str = "No hay una conexión activa.";
+/// La interfaz reconoce una consulta cancelada por este comienzo.
+const CANCELLED: &str = "Consulta cancelada";
+const INTERRUPTED: &str = "El servidor cortó la consulta";
+const NULL_CHARACTER: &str =
+    "El texto tiene un carácter nulo (\\0), que PostgreSQL no admite. No se ejecutó nada.";
+const NOT_APPLIED: &str = "La base no hizo ese cambio tal cual: un trigger, una regla o una política de seguridad lo impidió o hizo otra cosa. Actualizá la tabla para ver cómo quedó la fila.";
+/// Cada cuánto se repite el corte mientras la consulta siga corriendo.
+const INTERRUPT_AGAIN: Duration = Duration::from_millis(250);
 
 /// Resultado con los valores tal como los escribe Postgres.
 pub(crate) struct TextResult {
@@ -187,37 +195,10 @@ pub struct CreateIndexOptions {
     pub where_clause: Option<String>,
 }
 
-struct Connected {
-    client: Arc<Client>,
-    config: Config,
-}
-
 #[derive(Default)]
 pub struct SimpleDatabase {
-    connected: RwLock<Option<Connected>>,
-    /// El usuario abrió una transacción con BEGIN desde el editor.
-    in_transaction: AtomicBool,
-}
-
-/// Abre una conexión nueva. TLS valida siempre certificado y host.
-pub async fn open_client(config: &Config) -> Result<Client, String> {
-    let connector =
-        native_tls::TlsConnector::new().map_err(|e| format!("No se pudo iniciar TLS: {e}"))?;
-    let tls = postgres_native_tls::MakeTlsConnector::new(connector);
-    let (client, connection) = config.connect(tls).await.map_err(describe_connect_error)?;
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            log::info!("La conexión terminó: {e}");
-        }
-    });
-    // Formatos de texto fijos, aunque el servidor tenga otros configurados.
-    client
-        .batch_execute(
-            "SET datestyle = ISO; SET intervalstyle = postgres; SET extra_float_digits = 3",
-        )
-        .await
-        .map_err(|e| describe_error(&e))?;
-    Ok(client)
+    connection: RwLock<Option<Arc<Connection>>>,
+    runs: Runs,
 }
 
 /// Ejecuta SQL con el protocolo simple: el servidor devuelve cada valor como
@@ -332,11 +313,14 @@ impl Relation {
     }
 
     /// Orden que no deja empates: la clave primaria o, si no hay, la posición
-    /// física. Sin eso, dos páginas pueden repetir o saltear filas.
+    /// física, que con particiones o herencia se repite de una tabla hija a otra.
+    /// Sin eso, dos páginas pueden repetir o saltear filas.
     pub fn stable_order(&self) -> Vec<String> {
         match &self.key {
             Some(key) => key.iter().map(|c| sql::quote_ident(c)).collect(),
-            None if self.kind == "r" || self.kind == "m" => vec!["ctid".to_string()],
+            None if matches!(self.kind.as_str(), "r" | "p" | "m") => {
+                vec!["tableoid".to_string(), "ctid".to_string()]
+            }
             None => Vec::new(),
         }
     }
@@ -413,6 +397,9 @@ pub(crate) fn describe_error(error: &tokio_postgres::Error) -> String {
         }
         return message;
     };
+    if *db.code() == SqlState::QUERY_CANCELED {
+        return format!("{INTERRUPTED} ({}).", db.message());
+    }
     let mut message = db.message().to_string();
     if let Some(detail) = db.detail() {
         message.push_str(&format!("\nDetalle: {detail}"));
@@ -421,32 +408,6 @@ pub(crate) fn describe_error(error: &tokio_postgres::Error) -> String {
         message.push_str(&format!("\nSugerencia: {hint}"));
     }
     message
-}
-
-fn describe_connect_error(error: tokio_postgres::Error) -> String {
-    let help = match error.code() {
-        Some(&SqlState::INVALID_PASSWORD) => "Usuario o contraseña incorrectos.",
-        Some(&SqlState::INVALID_CATALOG_NAME) => "La base de datos no existe en ese servidor.",
-        Some(&SqlState::TOO_MANY_CONNECTIONS) => "El servidor no acepta más conexiones.",
-        _ => "",
-    };
-    let detail = describe_error(&error);
-    let lower = detail.to_lowercase();
-    let help = match help {
-        "" if lower.contains("password missing") => "Falta la contraseña.",
-        "" if lower.contains("certificate") || lower.contains("tls") => {
-            "Falló la conexión segura (TLS). Revisá el modo SSL y el certificado del servidor."
-        }
-        "" if error.code().is_none() => {
-            "No se pudo llegar al servidor. Revisá el host, el puerto y tu conexión."
-        }
-        known => known,
-    };
-    if help.is_empty() {
-        detail
-    } else {
-        format!("{help}\n{detail}")
-    }
 }
 
 /// Valor para la pantalla. Lo que JSON no representa sin pérdida (numeric,
@@ -458,7 +419,7 @@ fn to_json(text: Option<String>, column_type: Option<&Type>) -> Value {
     match column_type {
         Some(&Type::BOOL) => Value::Bool(text == "t"),
         Some(&Type::INT2 | &Type::INT4 | &Type::INT8) => match text.parse::<i64>() {
-            Ok(n) if n.abs() <= MAX_SAFE_INTEGER => n.into(),
+            Ok(n) if n.unsigned_abs() <= MAX_SAFE_INTEGER => n.into(),
             _ => Value::String(text),
         },
         Some(&Type::FLOAT4 | &Type::FLOAT8) => text
@@ -491,12 +452,8 @@ pub(crate) fn where_clause(filters: &[Filter]) -> Result<String, String> {
     Ok(format!(" WHERE {}", conditions.join(" AND ")))
 }
 
-fn key_condition(key: &Map<String, Value>) -> Result<String, String> {
-    if key.is_empty() {
-        return Err("La tabla no tiene clave primaria, así que no se puede ubicar la fila.".into());
-    }
-    Ok(key
-        .iter()
+fn key_condition(key: &Map<String, Value>) -> String {
+    key.iter()
         .map(|(column, value)| match value {
             Value::Null => format!("{} IS NULL", sql::quote_ident(column)),
             _ => format!(
@@ -506,164 +463,320 @@ fn key_condition(key: &Map<String, Value>) -> Result<String, String> {
             ),
         })
         .collect::<Vec<_>>()
-        .join(" AND "))
+        .join(" AND ")
+}
+
+async fn run(client: &Client, query: &str) -> Result<QueryResult, String> {
+    let start = Instant::now();
+    let text = query_text(client, query).await?;
+    let row_count = text.rows.len();
+    let types = text.types;
+    Ok(QueryResult {
+        column_types: types.iter().map(|t| t.name().to_string()).collect(),
+        rows: text
+            .rows
+            .into_iter()
+            .take(MAX_ROWS)
+            .map(|row| {
+                row.into_iter()
+                    .enumerate()
+                    .map(|(i, value)| to_json(value, types.get(i)))
+                    .collect()
+            })
+            .collect(),
+        columns: text.columns,
+        row_count,
+        truncated: row_count > MAX_ROWS,
+        rows_affected: text.affected,
+        execution_time_ms: start.elapsed().as_millis() as u64,
+        query_type: String::new(),
+        pagination: None,
+    })
+}
+
+/// Después de un error, o no hay transacción o quedó abortada y espera ROLLBACK. Si el
+/// servidor no contesta no se sabe, y es `None`.
+async fn is_transaction_aborted(client: &Client) -> Option<bool> {
+    match client.simple_query("SELECT 1").await {
+        Ok(_) => Some(false),
+        Err(e) if is_aborted(&e) => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Espera a que termine `work`. Si se pide cancelar, lo corta. Hace falta el turno en
+/// exclusiva: el corte cae sobre lo que esté corriendo en la conexión.
+async fn cancellable<T>(
+    session: &Session,
+    control: &Run<'_>,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::pin!(work);
+    let mut interrupted = false;
+    let result = loop {
+        tokio::select! {
+            // Primero el trabajo: el corte no sirve si todavía no salió.
+            biased;
+            result = &mut work => break result,
+            () = control.cancelled() => {
+                let sent = session.interrupt().await;
+                interrupted |= sent.is_ok();
+                // Un corte frena un solo mensaje. Si la consulta esperaba un bloqueo,
+                // frena la preparación y la consulta, que ya salió, vuelve a esperar.
+                if let Ok(result) = tokio::time::timeout(INTERRUPT_AGAIN, &mut work).await {
+                    break result;
+                }
+                control.answer(sent);
+            }
+        }
+    };
+    result.map_err(|e| {
+        if interrupted && e.starts_with(INTERRUPTED) {
+            format!("{CANCELLED}.")
+        } else {
+            e
+        }
+    })
+}
+
+async fn browse(client: &Client, request: &BrowseRequest) -> Result<QueryResult, String> {
+    let page = request.page.max(1);
+    let page_size = request.page_size.clamp(1, MAX_ROWS);
+    let table = request.table.quoted();
+    let conditions = where_clause(&request.filters)?;
+
+    let mut order: Vec<String> = request
+        .order_by
+        .iter()
+        .map(|c| {
+            let direction = if request.descending { "DESC" } else { "ASC" };
+            format!("{} {direction}", sql::quote_ident(c))
+        })
+        .collect();
+    order.extend(Relation::load(client, &request.table).await?.stable_order());
+    let order = if order.is_empty() {
+        String::new()
+    } else {
+        format!(" ORDER BY {}", order.join(", "))
+    };
+
+    let rows_query = format!(
+        "SELECT * FROM {table}{conditions}{order} LIMIT {page_size} OFFSET {}",
+        (page - 1) * page_size
+    );
+    let count_query = format!("SELECT count(*) FROM {table}{conditions}");
+    // Se esperan las dos aunque una falle: las dos ya salieron, y abandonar la otra la
+    // dejaría corriendo en el servidor sin nadie que la pueda cortar.
+    let (rows, count) = tokio::join!(run(client, &rows_query), query_text(client, &count_query));
+    let (mut result, count) = (rows?, count?);
+
+    let total_rows = count.rows[0][0]
+        .as_deref()
+        .and_then(|n| n.parse().ok())
+        .ok_or("No se pudo contar las filas.")?;
+    result.query_type = "SELECT".to_string();
+    result.pagination = Some(Pagination {
+        current_page: page,
+        page_size,
+        total_rows,
+        has_more: ((page * page_size) as u64) < total_rows,
+    });
+    Ok(result)
 }
 
 impl SimpleDatabase {
-    pub async fn connect(&self, config: Config) -> Result<(), String> {
-        let client = Arc::new(open_client(&config).await?);
-        *self.connected.write().await = Some(Connected { client, config });
-        self.in_transaction.store(false, Ordering::SeqCst);
-        Ok(())
+    /// Reemplaza la conexión activa por una ya abierta con `config`.
+    pub fn set_connection(&self, session: Session, config: Config) {
+        let connection = Arc::new(Connection::new(session, config));
+        *self.connection.write().unwrap() = Some(connection);
     }
 
-    pub async fn disconnect(&self) {
-        *self.connected.write().await = None;
-        self.in_transaction.store(false, Ordering::SeqCst);
+    pub fn disconnect(&self) {
+        *self.connection.write().unwrap() = None;
     }
 
-    pub async fn is_connected(&self) -> bool {
-        self.connected.read().await.is_some()
+    fn connection(&self) -> Result<Arc<Connection>, String> {
+        let connection = self.connection.read().unwrap().clone();
+        connection.ok_or_else(|| NOT_CONNECTED.to_string())
     }
 
     pub fn in_transaction(&self) -> bool {
-        self.in_transaction.load(Ordering::SeqCst)
+        self.connection().is_ok_and(|c| c.in_transaction())
     }
 
-    /// Cliente listo para usar. Si el servidor cerró la conexión (Neon lo hace por
-    /// inactividad) la vuelve a abrir. Pasa *antes* de enviar nada, por lo que
-    /// nunca se repite una consulta que ya había salido.
-    async fn client(&self) -> Result<Arc<Client>, String> {
-        match &*self.connected.read().await {
-            Some(c) if !c.client.is_closed() => return Ok(c.client.clone()),
-            Some(_) => {}
-            None => return Err(NOT_CONNECTED.to_string()),
+    /// Algo pedido para una base nunca se ejecuta en otra: si mientras esperaba su
+    /// turno se cambió de conexión, se descarta.
+    fn check_active(&self, connection: &Arc<Connection>) -> Result<(), String> {
+        match self.connection() {
+            Ok(active) if Arc::ptr_eq(&active, connection) => Ok(()),
+            _ => Err(format!(
+                "{CANCELLED}: la conexión cambió antes de que empezara."
+            )),
         }
-        let mut connected = self.connected.write().await;
-        let connected = connected.as_mut().ok_or(NOT_CONNECTED)?;
-        if connected.client.is_closed() {
-            let client = open_client(&connected.config)
-                .await
-                .map_err(|e| format!("La conexión se cortó y no se pudo restablecer.\n{e}"))?;
-            connected.client = Arc::new(client);
-            if self.in_transaction.swap(false, Ordering::SeqCst) {
-                return Err("La conexión se cortó con una transacción abierta y sus cambios se descartaron. Ya hay conexión de nuevo: empezá la transacción otra vez.".to_string());
-            }
-        }
-        Ok(connected.client.clone())
     }
 
-    pub(crate) async fn run_text(&self, query: &str) -> Result<TextResult, String> {
-        query_text(&*self.client().await?, query).await
+    /// Hace algo pedido desde la pantalla, sin arruinar la transacción que el usuario
+    /// tenga abierta si falla.
+    async fn operate<T>(
+        &self,
+        purpose: Purpose,
+        work: impl AsyncFnOnce(&Client) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let connection = self.connection()?;
+        let operation = connection
+            .operation(purpose, false, || self.check_active(&connection))
+            .await?;
+        let result = work(&operation).await;
+        operation.finish(result).await
     }
 
-    async fn run(&self, query: &str) -> Result<QueryResult, String> {
-        let start = Instant::now();
-        let text = self.run_text(query).await?;
-        let row_count = text.rows.len();
-        let types = text.types;
-        Ok(QueryResult {
-            column_types: types.iter().map(|t| t.name().to_string()).collect(),
-            rows: text
-                .rows
-                .into_iter()
-                .take(MAX_ROWS)
-                .map(|row| {
-                    row.into_iter()
-                        .enumerate()
-                        .map(|(i, value)| to_json(value, types.get(i)))
-                        .collect()
-                })
-                .collect(),
-            columns: text.columns,
-            row_count,
-            truncated: row_count > MAX_ROWS,
-            rows_affected: text.affected,
-            execution_time_ms: start.elapsed().as_millis() as u64,
-            query_type: String::new(),
-            pagination: None,
-        })
-    }
-
-    /// Consulta escrita por el usuario en el editor.
-    pub async fn execute_query(&self, query: &str) -> Result<QueryResult, String> {
+    /// Consulta escrita por el usuario en el editor. Con `run_id` se puede cancelar.
+    pub async fn execute_query(
+        &self,
+        query: &str,
+        run_id: Option<&str>,
+    ) -> Result<QueryResult, String> {
         if sql::statement_count(query) == 0 {
             return Err("No hay ninguna consulta para ejecutar.".to_string());
         }
         if sql::has_copy_from_stdin(query) {
             return Err(crate::export::COPY_NOT_SUPPORTED.to_string());
         }
-        let result = self.run(query).await;
-        let open = match &result {
-            Ok(_) => sql::transaction_after(query, self.in_transaction()),
-            Err(_) => self.is_transaction_aborted().await,
+        if sql::has_copy_to_stdout(query) {
+            return Err(
+                "COPY ... TO STDOUT no se puede ejecutar acá. Para bajar los datos, usá Exportar."
+                    .to_string(),
+            );
+        }
+        if query.contains('\0') {
+            return Err(NULL_CHARACTER.to_string());
+        }
+        let connection = self.connection()?;
+        let control = self.runs.start(run_id)?;
+        let (session, _turn) = tokio::select! {
+            biased;
+            () = control.cancelled() => {
+                return Err(format!("{CANCELLED} antes de empezar."));
+            }
+            turn = connection.exclusive(|| self.check_active(&connection)) => turn?,
         };
-        self.in_transaction.store(open, Ordering::SeqCst);
+
+        // PostgreSQL contesta este COMMIT sin error, pero descarta todo.
+        if connection.in_transaction()
+            && sql::confirms_open_transaction(query)
+            && is_transaction_aborted(&session).await == Some(true)
+        {
+            return Err("No se puede confirmar: una sentencia anterior falló y PostgreSQL va a descartar toda la transacción. Ejecutá ROLLBACK para cerrarla.".to_string());
+        }
+
+        let result = cancellable(&session, &control, run(&session, query)).await;
+
+        let expected = sql::transaction_after(query, connection.in_transaction());
+        connection.set_in_transaction(match &result {
+            Ok(_) => expected,
+            // Si se cortó la conexión no hay a quién preguntarle. La transacción sigue
+            // anotada para que lo próximo avise que se perdió, en vez de quedar
+            // confirmado por su cuenta.
+            Err(_) => is_transaction_aborted(&session).await.unwrap_or(expected),
+        });
+        if result.is_ok() && sql::discards_session(query) {
+            // El driver no se entera de que sus consultas preparadas ya no están.
+            connection.wear_out();
+        }
+        // Si falló no quedó aplicado nada, salvo lo que haya confirmado por su cuenta.
+        if result.is_ok() || sql::commits(query) {
+            connection.set_customized(sql::customized_after(query, connection.customized()));
+        }
         let mut result = result?;
         result.query_type = sql::analyze(query).query_type;
+        // Con RETURNING llegan las filas modificadas en lugar de su cantidad.
+        if matches!(
+            result.query_type.as_str(),
+            "INSERT" | "UPDATE" | "DELETE" | "MERGE"
+        ) && sql::statement_count(query) == 1
+            && !result.columns.is_empty()
+        {
+            result.rows_affected = result.row_count as u64;
+        }
         Ok(result)
     }
 
-    /// Después de un error, o no hay transacción o quedó abortada y espera ROLLBACK.
-    async fn is_transaction_aborted(&self) -> bool {
-        let client = match &*self.connected.read().await {
-            Some(c) => c.client.clone(),
-            None => return false,
-        };
-        matches!(client.simple_query("SELECT 1").await, Err(e) if is_aborted(&e))
+    /// Corta esa consulta, o la saca de la espera. Si ya terminó no hace nada.
+    pub async fn cancel_query(&self, run_id: &str) -> Result<(), String> {
+        self.runs.cancel(run_id).await
+    }
+
+    async fn change_structure(&self, query: &str) -> Result<(), String> {
+        self.operate(Purpose::Write, async |client| {
+            query_text(client, query).await.map(|_| ())
+        })
+        .await
     }
 
     async fn fetch<T: DeserializeOwned>(&self, query: &str) -> Result<Vec<T>, String> {
-        fetch(&*self.client().await?, query).await
+        self.operate(Purpose::Read, async |client| fetch(client, query).await)
+            .await
     }
 
     // ----- Datos de una tabla -----
 
-    pub async fn browse_table(&self, request: &BrowseRequest) -> Result<QueryResult, String> {
-        let page = request.page.max(1);
-        let page_size = request.page_size.clamp(1, MAX_ROWS);
-        let table = request.table.quoted();
-        let conditions = where_clause(&request.filters)?;
-
-        let mut order: Vec<String> = request
-            .order_by
-            .iter()
-            .map(|c| {
-                let direction = if request.descending { "DESC" } else { "ASC" };
-                format!("{} {direction}", sql::quote_ident(c))
-            })
-            .collect();
-        order.extend(
-            Relation::load(&*self.client().await?, &request.table)
-                .await?
-                .stable_order(),
-        );
-        let order = if order.is_empty() {
-            String::new()
-        } else {
-            format!(" ORDER BY {}", order.join(", "))
+    /// Con `run_id` se puede cancelar: la tabla puede ser enorme, o tenerla bloqueada
+    /// otra sesión.
+    pub async fn browse_table(
+        &self,
+        request: &BrowseRequest,
+        run_id: Option<&str>,
+    ) -> Result<QueryResult, String> {
+        let connection = self.connection()?;
+        let control = self.runs.start(run_id)?;
+        let operation = tokio::select! {
+            biased;
+            () = control.cancelled() => {
+                return Err(format!("{CANCELLED} antes de empezar."));
+            }
+            operation = connection.operation(Purpose::Read, true, || self.check_active(&connection)) => operation?,
         };
+        let result = cancellable(&operation, &control, browse(&operation, request)).await;
+        operation.finish(result).await
+    }
 
-        let rows_query = format!(
-            "SELECT * FROM {table}{conditions}{order} LIMIT {page_size} OFFSET {}",
-            (page - 1) * page_size
-        );
-        let count_query = format!("SELECT count(*) FROM {table}{conditions}");
-        let (mut result, count) =
-            tokio::try_join!(self.run(&rows_query), self.run_text(&count_query))?;
-
-        let total_rows = count.rows[0][0]
-            .as_deref()
-            .and_then(|n| n.parse().ok())
-            .ok_or("No se pudo contar las filas.")?;
-        result.query_type = "SELECT".to_string();
-        result.pagination = Some(Pagination {
-            current_page: page,
-            page_size,
-            total_rows,
-            has_more: ((page * page_size) as u64) < total_rows,
-        });
-        Ok(result)
+    /// Ejecuta `{change} WHERE ... {suffix}` sobre la fila que tiene esa clave. Si
+    /// no la identifica del todo no toca nada, y tampoco hace fallar una transacción
+    /// que el usuario tenga abierta.
+    async fn change_row(
+        &self,
+        table: &TableRef,
+        key: &Map<String, Value>,
+        change: &str,
+        suffix: &str,
+    ) -> Result<QueryResult, String> {
+        let (result, found) = self
+            .operate(Purpose::Write, async |client| {
+                let columns = Relation::load(client, table).await?.key.ok_or(
+                    "La tabla no tiene clave primaria, así que no se puede ubicar la fila.",
+                )?;
+                // Con una parte de la clave cambiarían todas las filas que la comparten.
+                if key.len() != columns.len() || !columns.iter().all(|c| key.contains_key(c)) {
+                    return Err("Los datos en pantalla no coinciden con la clave primaria de la tabla, así que no se modificó nada. Actualizá la tabla y volvé a intentar.".to_string());
+                }
+                // Una tabla hija puede repetir la clave de la madre.
+                let row = key_condition(key);
+                let count = format!("SELECT count(*) FROM {} WHERE {row}", table.quoted());
+                let change = format!("{change} WHERE {row} AND ({count}) = 1{suffix}");
+                let result = run(client, &change).await?;
+                if result.rows_affected > 0 || !result.rows.is_empty() {
+                    return Ok((result, None));
+                }
+                let found = query_text(client, &count).await?.rows.swap_remove(0).swap_remove(0);
+                Ok((result, found))
+            })
+            .await?;
+        // Afuera de la operación: si un trigger hizo otra cosa, eso queda.
+        match found.as_deref() {
+            None | Some("0") => Ok(result),
+            Some("1") => Err(NOT_APPLIED.to_string()),
+            Some(_) => Err("Hay más de una fila con esa clave, por ejemplo en una tabla heredada, así que no se modificó ninguna. Actualizá la tabla, o hacé el cambio desde el editor.".to_string()),
+        }
     }
 
     /// Devuelve la fila como quedó en la base, con valores normalizados y
@@ -687,13 +800,9 @@ impl SimpleDatabase {
                 )
             })
             .collect();
-        let query = format!(
-            "UPDATE {} SET {} WHERE {} RETURNING *",
-            table.quoted(),
-            assignments.join(", "),
-            key_condition(key)?
-        );
-        Ok(self.run(&query).await?.rows.into_iter().next())
+        let update = format!("UPDATE {} SET {}", table.quoted(), assignments.join(", "));
+        let result = self.change_row(table, key, &update, " RETURNING *").await?;
+        Ok(result.rows.into_iter().next())
     }
 
     /// Las columnas que no se indican usan su valor por defecto.
@@ -710,7 +819,10 @@ impl SimpleDatabase {
             format!("({}) VALUES ({})", columns.join(", "), literals.join(", "))
         };
         let query = format!("INSERT INTO {} {body} RETURNING *", table.quoted());
-        Ok(self.run(&query).await?.rows.into_iter().next())
+        let result = self
+            .operate(Purpose::Write, async |client| run(client, &query).await)
+            .await?;
+        Ok(result.rows.into_iter().next())
     }
 
     pub async fn delete_row(
@@ -718,12 +830,11 @@ impl SimpleDatabase {
         table: &TableRef,
         key: &Map<String, Value>,
     ) -> Result<u64, String> {
-        let query = format!(
-            "DELETE FROM {} WHERE {}",
-            table.quoted(),
-            key_condition(key)?
-        );
-        Ok(self.run_text(&query).await?.affected)
+        let delete = format!("DELETE FROM {}", table.quoted());
+        Ok(self
+            .change_row(table, key, &delete, "")
+            .await?
+            .rows_affected)
     }
 
     // ----- Estructura -----
@@ -741,7 +852,10 @@ impl SimpleDatabase {
     }
 
     pub async fn get_table_metadata(&self, table: &TableRef) -> Result<TableMetadata, String> {
-        table_metadata(&*self.client().await?, table).await
+        self.operate(Purpose::Read, async |client| {
+            table_metadata(client, table).await
+        })
+        .await
     }
 
     pub async fn get_table_indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>, String> {
@@ -850,24 +964,38 @@ impl SimpleDatabase {
             options.index_type,
             columns.join(", "),
         );
-        self.run_text(&query).await.map(|_| ())
+        if sql::statement_count(&query) != 1 {
+            return Err("La condición del índice no puede tener más de una sentencia.".to_string());
+        }
+        self.change_structure(&query).await
     }
 
     pub async fn drop_index(&self, schema: &str, name: &str) -> Result<(), String> {
         let query = format!("DROP INDEX {}", sql::qualified(schema, name));
-        self.run_text(&query).await.map(|_| ())
+        self.change_structure(&query).await
     }
 
     /// Conexión independiente para exportar o importar. No frena la pantalla y lo
     /// que cambie en su sesión (`search_path`, por ejemplo) no afecta al editor.
-    pub(crate) async fn separate_client(&self) -> Result<Client, String> {
-        if self.in_transaction() {
+    pub(crate) async fn separate_client(&self) -> Result<Session, String> {
+        let connection = self.connection()?;
+        if connection.in_transaction() {
             return Err("Hay una transacción abierta en el editor. Cerrala con COMMIT o ROLLBACK y volvé a intentar.".to_string());
         }
-        let config = match &*self.connected.read().await {
-            Some(c) => c.config.clone(),
-            None => return Err(NOT_CONNECTED.to_string()),
-        };
-        open_client(&config).await
+        Session::open(connection.config()).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn integers_that_javascript_would_round_travel_as_text() {
+        let int8 = |text: &str| to_json(Some(text.to_string()), Some(&Type::INT8));
+        assert_eq!(int8("9007199254740991"), json!(9007199254740991_i64));
+        assert_eq!(int8("9007199254740992"), json!("9007199254740992"));
+        assert_eq!(int8("-9223372036854775808"), json!("-9223372036854775808"));
     }
 }

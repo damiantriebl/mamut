@@ -3,18 +3,25 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio_postgres::config::{ChannelBinding, Host, SslMode as PgSslMode};
 use tokio_postgres::Config;
 
 const APPLICATION_NAME: &str = "PostgressAdmin";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// El valor habitual es de dos horas: si un router corta la conexión durante una
+/// consulta larga, la pantalla esperaría todo ese tiempo.
+const KEEPALIVE: Duration = Duration::from_secs(60);
+
+const INVALID_HOST: &str = "El host no es válido. Escribí solo el nombre o la IP del servidor, sin usuario, puerto ni barras.";
 
 /// Parámetros de URL que entiende el driver. Los demás (`schema`, `pgbouncer`,
 /// `sslrootcert`...) son de otras herramientas y se ignoran.
 const KNOWN_PARAMS: &[&str] = &["sslmode", "options", "channel_binding"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// De menos a más seguro: el orden se usa para comparar.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SslMode {
     Disable,
@@ -107,14 +114,30 @@ impl ConnectionConfig {
                     .to_string(),
             );
         }
+        // Sin codificar, estos caracteres cortan la clave antes de tiempo y el resto
+        // terminaría guardado a la vista como host o como base de datos.
+        let encoding_error = |character: &str, code: &str| {
+            Err(format!("Hay un {character} sin codificar. Si es parte de la contraseña o del usuario, escribilo como {code}, o cargá la conexión por campos."))
+        };
+        if text.matches('@').count() > 1 {
+            return encoding_error("@", "%40");
+        }
+        if text
+            .find('?')
+            .zip(text.find('@'))
+            .is_some_and(|(q, at)| q < at)
+        {
+            return encoding_error("?", "%3F");
+        }
         let config: Config = normalize_url(text).parse().map_err(|_| {
-            "La cadena de conexión no es válida. Si la clave tiene caracteres como @, / o #, cargá la conexión por campos."
+            "La cadena de conexión no es válida. Revisala o cargá la conexión por campos."
                 .to_string()
         })?;
 
         let host = match config.get_hosts() {
             [Host::Tcp(host)] if !host.is_empty() => host.clone(),
             [] => return Err("Falta el host en la cadena de conexión.".to_string()),
+            [_] => return Err(INVALID_HOST.to_string()),
             _ => return Err("La cadena tiene que indicar un solo host.".to_string()),
         };
         let username = config
@@ -144,6 +167,7 @@ impl ConnectionConfig {
             options: config.get_options().map(str::to_string),
             require_channel_binding: config.get_channel_binding() == ChannelBinding::Require,
         };
+        parsed.validate()?;
         Ok((parsed, password))
     }
 
@@ -157,10 +181,35 @@ impl ConnectionConfig {
                 return Err(format!("Falta {label}."));
             }
         }
+        let host = self.host.trim();
+        let is_name = host
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if !is_name && host.parse::<IpAddr>().is_err() {
+            return Err(INVALID_HOST.to_string());
+        }
         if self.port == 0 {
             return Err("El puerto no es válido.".to_string());
         }
         Ok(())
+    }
+
+    fn same_server(&self, other: &Self) -> bool {
+        self.host.trim().to_lowercase() == other.host.trim().to_lowercase()
+            && self.port == other.port
+    }
+
+    pub fn same_database(&self, other: &Self) -> bool {
+        self.same_server(other) && self.database.trim() == other.database.trim()
+    }
+
+    /// La contraseña guardada para `saved` también se puede usar con estos datos:
+    /// va al mismo servidor, para el mismo usuario y por un canal igual de seguro.
+    pub fn can_reuse_password_of(&self, saved: &Self) -> bool {
+        self.same_server(saved)
+            && self.username.trim() == saved.username.trim()
+            && self.ssl_mode >= saved.ssl_mode
+            && self.require_channel_binding >= saved.require_channel_binding
     }
 
     /// Arma la configuración del driver campo por campo. No pasa por una URL, así
@@ -174,6 +223,7 @@ impl ConnectionConfig {
             .user(self.username.trim())
             .application_name(APPLICATION_NAME)
             .connect_timeout(CONNECT_TIMEOUT)
+            .keepalives_idle(KEEPALIVE)
             .ssl_mode(match self.ssl_mode {
                 SslMode::Disable => PgSslMode::Disable,
                 SslMode::Prefer => PgSslMode::Prefer,
@@ -304,6 +354,99 @@ mod tests {
         ] {
             let error = ConnectionConfig::parse(bad).unwrap_err();
             assert!(!error.contains("hunter2"));
+        }
+    }
+
+    #[test]
+    fn rejects_urls_whose_password_would_end_up_somewhere_else() {
+        // Con un @ sin codificar, el resto de la clave se leía como host o como base.
+        for bad in [
+            "postgresql://ana:hun@ter2@host/db",
+            "postgresql://ana:hun@ter2/x@host/db",
+            "postgresql://ana:hun@ter2?x@host/db",
+            "postgresql://ana:hun@ter2#x@host/db?sslmode=require",
+            "postgresql://ana@servidor:ter2@host/db",
+        ] {
+            let error = ConnectionConfig::parse(bad).unwrap_err();
+            assert!(error.contains("%40"), "{bad}: {error}");
+            assert!(
+                !error.contains("ter2") && !error.contains("host/db"),
+                "{error}"
+            );
+        }
+        for bad in [
+            "postgresql://ana:ter2?x@host/db",
+            "postgresql://ana:5432?ter2@host/db?sslmode=require",
+        ] {
+            let error = ConnectionConfig::parse(bad).unwrap_err();
+            assert!(error.contains("%3F"), "{bad}: {error}");
+            assert!(
+                !error.contains("ter2") && !error.contains("host/db"),
+                "{error}"
+            );
+        }
+        for bad in [
+            "postgresql://ana:ter2@ho st/db",
+            "postgresql://ana:ter2@ho%40st/db",
+            "postgresql://ana:ter2@%2Ftmp/db",
+        ] {
+            let error = ConnectionConfig::parse(bad).unwrap_err();
+            assert!(
+                error.contains("host") && !error.contains("ter2"),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_the_password_when_the_url_is_not_ambiguous() {
+        for (url, expected) in [
+            ("postgres://ana:a/b#c:d@host/db", "a/b#c:d"),
+            ("postgres://ana:a%40b%3Fc%2F@host/db", "a@b?c/"),
+            ("postgres://ana:100%@host/db?sslmode=require", "100%"),
+        ] {
+            let (config, password) = ConnectionConfig::parse(url).unwrap();
+            assert_eq!(password.as_deref(), Some(expected));
+            assert_eq!(
+                (config.host.as_str(), config.database.as_str()),
+                ("host", "db")
+            );
+        }
+    }
+
+    #[test]
+    fn the_host_is_only_a_name_or_an_address() {
+        let (valid, _) = ConnectionConfig::parse("postgres://u@h/d").unwrap();
+        let with_host = |host: &str| {
+            ConnectionConfig {
+                host: host.to_string(),
+                ..valid.clone()
+            }
+            .validate()
+        };
+        for good in [
+            "localhost",
+            " db.ejemplo.com ",
+            "mi_servidor",
+            "ñandú.local",
+            "10.0.0.1",
+            "::1",
+        ] {
+            assert_eq!(with_host(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "ss@host",
+            "host/db",
+            "ho st",
+            "host:5432",
+            "/tmp",
+            "a,b",
+            "h?x",
+            "h#x",
+            "\\\\pc",
+        ] {
+            let error = with_host(bad).unwrap_err();
+            assert!(!error.contains(bad), "{error}");
         }
     }
 

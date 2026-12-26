@@ -75,9 +75,11 @@ impl Output {
             .file_name()
             .ok_or("Elegí un nombre de archivo.")?
             .to_os_string();
-        name.push(".parcial");
+        // Nombre único: no pisa un archivo ajeno ni choca con otra exportación.
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        name.push(format!(".{}.parcial", &id[..8]));
         let temporary = path.with_file_name(name);
-        let file = File::create(&temporary).map_err(write_error)?;
+        let file = File::create_new(&temporary).map_err(write_error)?;
         Ok(Self {
             path: path.to_path_buf(),
             temporary,
@@ -115,7 +117,7 @@ impl Drop for Output {
 }
 
 fn write_error(error: std::io::Error) -> String {
-    format!("No se pudo escribir el archivo: {error}")
+    format!("No se pudo escribir el archivo. Revisá que no esté abierto en otro programa y que se pueda escribir en esa carpeta.\n{error}")
 }
 
 // ----- Formatos -----
@@ -154,8 +156,12 @@ fn text_literal(value: Option<&str>, column_type: &Type) -> String {
         None => "NULL".to_string(),
         Some("t") if *column_type == Type::BOOL => "true".to_string(),
         Some("f") if *column_type == Type::BOOL => "false".to_string(),
-        // `NaN` e `Infinity` sí necesitan comillas.
-        Some(v) if is_numeric(column_type) && v.ends_with(|c: char| c.is_ascii_digit()) => {
+        // `NaN` e `Infinity` sí necesitan comillas. `-0` también, para no perder el signo.
+        Some(v)
+            if is_numeric(column_type)
+                && v.ends_with(|c: char| c.is_ascii_digit())
+                && v != "-0" =>
+        {
             v.to_string()
         }
         Some(v) => sql::quote_literal(v),
@@ -180,16 +186,23 @@ impl SimpleDatabase {
             )
             .await
             .map_err(|e| describe_error(&e))?;
+        if options.format == Format::SqlBackup {
+            // Si una política oculta filas, falla en vez de respaldar solo algunas.
+            client
+                .batch_execute("SET LOCAL row_security = off")
+                .await
+                .map_err(|e| describe_error(&e))?;
+        }
 
         let relation = Relation::load(&client, table).await?;
         let mut output = Output::create(&options.path)?;
         let rows = match options.format {
             Format::Csv => {
-                let source = select(table, "*", filters, &relation)?;
+                let source = select(&table.quoted(), "*", filters, &relation)?;
                 export_csv(&client, &source, options.include_headers, &mut output).await?
             }
             Format::Json => {
-                let source = select(table, "*", filters, &relation)?;
+                let source = select(&table.quoted(), "*", filters, &relation)?;
                 export_json(&client, &source, options.pretty_json, &mut output).await?
             }
             Format::SqlInsert | Format::SqlSeed | Format::SqlBackup => {
@@ -212,7 +225,7 @@ impl SimpleDatabase {
 }
 
 fn select(
-    table: &TableRef,
+    source: &str,
     columns: &str,
     filters: &[Filter],
     relation: &Relation,
@@ -224,8 +237,7 @@ fn select(
         format!(" ORDER BY {}", order.join(", "))
     };
     Ok(format!(
-        "SELECT {columns} FROM {}{}{order}",
-        table.quoted(),
+        "SELECT {columns} FROM {source}{}{order}",
         where_clause(filters)?
     ))
 }
@@ -236,6 +248,15 @@ async fn for_each_batch(
     query: &str,
     mut handle: impl FnMut(&[String], &[Type], Vec<Vec<Option<String>>>) -> Result<(), String>,
 ) -> Result<usize, String> {
+    // Los filtros se interpretan como en la pantalla, con el `search_path` habitual:
+    // los operadores de una extensión no se encuentran si está vacío.
+    let set_path = |path: &'static str| async move {
+        client
+            .batch_execute(&format!("SET LOCAL search_path = {path}"))
+            .await
+            .map_err(|e| describe_error(&e))
+    };
+    set_path("DEFAULT").await?;
     // FETCH no informa los tipos de las columnas; la consulta original sí.
     let statement = client
         .prepare(query)
@@ -250,6 +271,7 @@ async fn for_each_batch(
         .batch_execute(&format!("DECLARE export_rows NO SCROLL CURSOR FOR {query}"))
         .await
         .map_err(|e| describe_error(&e))?;
+    set_path("''").await?;
     let mut total = 0;
     loop {
         let batch = query_text(client, &format!("FETCH {FETCH_SIZE} FROM export_rows")).await?;
@@ -302,7 +324,8 @@ async fn export_json(
     output: &mut Output,
 ) -> Result<usize, String> {
     // Postgres arma cada objeto: conserva los decimales, los arrays y el JSON.
-    let query = format!("SELECT row_to_json(t, {pretty})::text FROM ({source}) t");
+    // Con `t` a secas usaría la columna que se llame así, si hay una.
+    let query = format!("SELECT row_to_json(t.*, {pretty})::text FROM ({source}) t");
     let mut separator = "[\n";
     let rows = for_each_batch(client, &query, |_, _, rows| {
         for row in rows {
@@ -405,7 +428,7 @@ async fn export_sql(
     ))?;
     if backup {
         output
-            .write("-- No incluye triggers, permisos, políticas de seguridad ni comentarios.\n")?;
+            .write("-- No incluye triggers, permisos, políticas de seguridad, comentarios ni las filas de tablas hijas.\n-- Los dominios, tipos compuestos, extensiones y funciones que use tienen que existir antes.\n")?;
         output.write(&structure(client, table, relation, &sequences).await?)?;
     }
     output.write("\n")?;
@@ -424,9 +447,19 @@ async fn export_sql(
                 return Err(format!("No se pudo leer la secuencia {}.", sequence.name));
             };
             output.write(&format!(
-                "SELECT pg_catalog.setval({target}, {last}, {});\n",
+                "SELECT pg_catalog.setval({target}, {last}, {})",
                 called == "t"
             ))?;
+            // Si no es de esta tabla, otras pueden seguir usándola: solo se adelanta,
+            // porque retroceder repetiría ids.
+            if sequence.column.is_none() {
+                output.write(&format!(
+                    " FROM {} WHERE last_value {} {last} OR (last_value = {last} AND NOT is_called)",
+                    sequence.name,
+                    if sequence.increment > 0 { "<" } else { ">" }
+                ))?;
+            }
+            output.write(";\n")?;
         } else if let (Some(column), true) = (&sequence.column, sequence.increment > 0 && rows > 0)
         {
             // Los datos traen sus propios ids: sin esto, el próximo alta chocaría.
@@ -484,7 +517,12 @@ async fn write_inserts(
         .any(|k| k.referenced_schema == table.schema && k.referenced_table == table.name);
 
     let mut written = 0;
-    let source = select(table, &columns, filters, relation)?;
+    let from = match format {
+        // Las filas de las tablas hijas van en el respaldo de cada una.
+        Format::SqlBackup => format!("ONLY {}", table.quoted()),
+        _ => table.quoted(),
+    };
+    let source = select(&from, &columns, filters, relation)?;
     let rows = for_each_batch(client, &source, |_, types, rows| {
         for row in rows {
             let starts = written == 0 || (!references_itself && written % ROWS_PER_INSERT == 0);
@@ -546,7 +584,7 @@ async fn structure(
         client,
         &format!(
             "SELECT e.oid::regtype::text AS name,
-                    (SELECT json_agg(enumlabel ORDER BY enumsortorder)
+                    (SELECT coalesce(json_agg(enumlabel ORDER BY enumsortorder), '[]')
                      FROM pg_enum WHERE enumtypid = e.oid) AS labels
              FROM pg_type e
              WHERE e.typtype = 'e' AND e.oid IN (
@@ -587,12 +625,14 @@ async fn structure(
     );
     for e in enums {
         let labels: Vec<_> = e.labels.iter().map(|l| sql::quote_literal(l)).collect();
-        // CREATE TYPE no tiene IF NOT EXISTS.
-        out.push_str(&format!(
-            "DO $enum$ BEGIN CREATE TYPE {} AS ENUM ({}); EXCEPTION WHEN duplicate_object THEN NULL; END $enum$;\n",
+        // CREATE TYPE no tiene IF NOT EXISTS. El bloque va como texto citado porque
+        // un delimitador `$...$` podría aparecer dentro de un nombre o un valor.
+        let block = format!(
+            "BEGIN CREATE TYPE {} AS ENUM ({}); EXCEPTION WHEN duplicate_object THEN NULL; END",
             e.name,
             labels.join(", ")
-        ));
+        );
+        out.push_str(&format!("DO {};\n", sql::quote_literal(&block)));
     }
     for s in sequences.iter().filter(|s| !s.is_identity) {
         out.push_str(&format!(
@@ -818,10 +858,11 @@ impl SimpleDatabase {
                 _ => None,
             });
             let place = line.map(|l| format!("Línea {l}: ")).unwrap_or_default();
-            let outcome = if error.is_closed() {
+            let outcome = if error.as_db_error().is_none() {
+                // No fue el servidor el que rechazó algo: no se sabe hasta dónde llegó.
                 ""
-            } else if sql::commits(&script) {
-                "\nEl archivo tiene sus propios COMMIT: puede haber quedado aplicado en parte."
+            } else if sql::may_apply_in_part(&script) {
+                "\nEl archivo confirma cambios por su cuenta: puede haber quedado aplicado en parte."
             } else {
                 "\nNo se aplicó ningún cambio."
             };
@@ -870,6 +911,8 @@ mod tests {
             "12345678901234567890.10"
         );
         assert_eq!(numeric("NaN"), "'NaN'");
+        // Sin comillas, Postgres lee el entero 0 y pierde el signo.
+        assert_eq!(text_literal(Some("-0"), &Type::FLOAT8), "'-0'");
         assert_eq!(text_literal(Some("t"), &Type::BOOL), "true");
         assert_eq!(text_literal(Some("t"), &Type::TEXT), "'t'");
         assert_eq!(text_literal(Some("5"), &Type::TEXT), "'5'");
@@ -936,6 +979,46 @@ mod tests {
             pretty_json: false,
         };
         assert!(export_result(&result(), &options).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "anterior");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_temporary_file_never_replaces_another_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("salida.csv.parcial");
+        std::fs::write(&other, "ajeno").unwrap();
+        let options = ExportOptions {
+            format: Format::Csv,
+            path: dir.path().join("salida.csv"),
+            include_headers: true,
+            pretty_json: false,
+        };
+        export_result(&result(), &options).unwrap();
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "ajeno");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn says_what_to_do_when_another_program_has_the_file_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("salida.csv");
+        std::fs::write(&path, "anterior").unwrap();
+        let _excel = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let options = ExportOptions {
+            format: Format::Csv,
+            path: path.clone(),
+            include_headers: true,
+            pretty_json: false,
+        };
+        let error = export_result(&result(), &options).unwrap_err();
+        assert!(error.contains("abierto en otro programa"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "anterior");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
