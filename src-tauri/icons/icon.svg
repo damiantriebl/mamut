@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <rect x="32" y="32" width="960" height="960" rx="212" fill="#115e59"/>
+  <!-- Tapa y tres discos; los cortes siguen la curva de la tapa. -->
+  <path fill="#f8fafc" d="M212 272v112c0 62 134 112 300 112s300-50 300-112v-112z"/>
+  <ellipse cx="512" cy="272" rx="300" ry="112" fill="#5eead4"/>
+  <path fill="#f8fafc" d="M212 476v92c0 62 134 112 300 112s300-50 300-112v-92c0 62-134 112-300 112s-300-50-300-112z"/>
+  <path fill="#f8fafc" d="M212 660v92c0 62 134 112 300 112s300-50 300-112v-92c0 62-134 112-300 112s-300-50-300-112z"/>
+</svg>
