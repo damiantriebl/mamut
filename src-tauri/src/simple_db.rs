@@ -1,28 +1,107 @@
-use std::sync::Arc;
-use tokio::sync::Mutex;
-use tokio_postgres::Client;
-use postgres_native_tls::MakeTlsConnector;
-use serde::{Deserialize, Serialize};
-use base64;
+//! Conexión activa: ejecuta consultas, navega tablas y edita filas.
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimpleQueryResult {
+use crate::sql;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::RwLock;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{types::Type, Client, Config, SimpleQueryMessage};
+
+/// Tope de filas que se mandan a la pantalla de una sola vez.
+pub const MAX_ROWS: usize = 10_000;
+/// Enteros más grandes pierden precisión en JavaScript y viajan como texto.
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QueryResult {
     pub columns: Vec<String>,
-    pub rows: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub column_types: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    /// Filas devueltas por la consulta, aunque `rows` se haya recortado.
+    #[serde(default)]
     pub row_count: usize,
+    #[serde(default)]
+    pub truncated: bool,
+    /// Filas insertadas, modificadas o borradas.
+    #[serde(default)]
+    pub rows_affected: u64,
+    #[serde(default)]
     pub execution_time_ms: u64,
+    #[serde(default)]
+    pub query_type: String,
+    #[serde(default)]
+    pub pagination: Option<Pagination>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SimpleColumn {
+pub struct Pagination {
+    pub current_page: usize,
+    pub page_size: usize,
+    pub total_rows: u64,
+    pub has_more: bool,
+}
+
+const NOT_CONNECTED: &str = "No hay una conexión activa.";
+
+/// Resultado con los valores tal como los escribe Postgres.
+pub(crate) struct TextResult {
+    pub columns: Vec<String>,
+    /// Vacío cuando se ejecutaron varias sentencias juntas.
+    pub types: Vec<Type>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub affected: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TableRef {
+    pub schema: String,
     pub name: String,
-    pub data_type: String,
+}
+
+impl TableRef {
+    pub fn quoted(&self) -> String {
+        sql::qualified(&self.schema, &self.name)
+    }
+    /// Condición para ubicar la tabla en `pg_class c` + `pg_namespace n`.
+    pub(crate) fn catalog_filter(&self) -> String {
+        format!(
+            "n.nspname = {} AND c.relname = {}",
+            sql::quote_literal(&self.schema),
+            sql::quote_literal(&self.name)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Filter {
+    pub column: String,
+    pub operator: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BrowseRequest {
+    pub table: TableRef,
+    #[serde(default)]
+    pub filters: Vec<Filter>,
+    #[serde(default)]
+    pub order_by: Option<String>,
+    #[serde(default)]
+    pub descending: bool,
+    pub page: usize,
+    pub page_size: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TableInfo {
     pub name: String,
     pub schema: String,
+    /// Estimación del servidor; `None` si la tabla nunca se analizó.
     pub row_count: Option<i64>,
 }
 
@@ -30,31 +109,30 @@ pub struct TableInfo {
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,
+    pub udt_name: String,
     pub is_nullable: bool,
     pub default_value: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DetailedColumnInfo {
-    pub name: String,
-    pub data_type: String,
-    pub udt_name: String, // User-defined type name (for enums, custom types)
-    pub is_nullable: bool,
-    pub default_value: Option<String>,
-    pub character_maximum_length: Option<i32>,
-    pub numeric_precision: Option<i32>,
-    pub numeric_scale: Option<i32>,
+    pub is_identity: bool,
+    pub identity_always: bool,
+    pub is_generated: bool,
     pub is_primary_key: bool,
     pub is_foreign_key: bool,
+    pub enum_values: Option<Vec<String>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ForeignKeyInfo {
     pub name: String,
-    pub table_name: String,
-    pub column_name: String,
+    pub columns: Vec<String>,
+    pub referenced_schema: String,
     pub referenced_table: String,
-    pub referenced_column: String,
+    pub referenced_columns: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TableMetadata {
+    pub columns: Vec<ColumnInfo>,
+    pub foreign_keys: Vec<ForeignKeyInfo>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -67,7 +145,7 @@ pub struct IndexInfo {
     pub is_primary: bool,
     pub index_type: String,
     pub definition: String,
-    pub size_bytes: Option<u64>,
+    pub size_bytes: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -75,8 +153,8 @@ pub struct ViewInfo {
     pub name: String,
     pub schema: String,
     pub definition: String,
-    pub is_updatable: bool,
-    pub check_option: Option<String>,
+    pub is_materialized: bool,
+    pub size_bytes: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -84,1951 +162,712 @@ pub struct StoredProcedureInfo {
     pub name: String,
     pub schema: String,
     pub language: String,
+    pub is_procedure: bool,
     pub return_type: Option<String>,
-    pub argument_types: Vec<String>,
+    pub arguments: String,
     pub definition: String,
-    pub is_security_definer: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct MaterializedViewInfo {
-    pub name: String,
-    pub schema: String,
-    pub definition: String,
-    pub is_populated: bool,
-    pub size_bytes: Option<u64>,
-    pub row_count: Option<i64>,
+pub struct DatabaseStatistics {
+    pub database_size: i64,
+    pub table_count: i64,
+    pub index_count: i64,
+    pub schema_count: i64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct CreateIndexOptions {
     pub name: String,
-    pub table_name: String,
-    pub schema_name: Option<String>,
+    pub table: TableRef,
     pub columns: Vec<String>,
     pub is_unique: bool,
-    pub index_type: Option<String>,
+    pub index_type: String,
+    #[serde(default)]
     pub where_clause: Option<String>,
 }
 
+struct Connected {
+    client: Arc<Client>,
+    config: Config,
+}
+
+#[derive(Default)]
 pub struct SimpleDatabase {
-    client: Arc<Mutex<Option<Client>>>,
-    connection_string: Option<String>,
+    connected: RwLock<Option<Connected>>,
+    /// El usuario abrió una transacción con BEGIN desde el editor.
+    in_transaction: AtomicBool,
+}
+
+/// Abre una conexión nueva. TLS valida siempre certificado y host.
+pub async fn open_client(config: &Config) -> Result<Client, String> {
+    let connector =
+        native_tls::TlsConnector::new().map_err(|e| format!("No se pudo iniciar TLS: {e}"))?;
+    let tls = postgres_native_tls::MakeTlsConnector::new(connector);
+    let (client, connection) = config.connect(tls).await.map_err(describe_connect_error)?;
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            log::info!("La conexión terminó: {e}");
+        }
+    });
+    // Formatos de texto fijos, aunque el servidor tenga otros configurados.
+    client
+        .batch_execute(
+            "SET datestyle = ISO; SET intervalstyle = postgres; SET extra_float_digits = 3",
+        )
+        .await
+        .map_err(|e| describe_error(&e))?;
+    Ok(client)
+}
+
+/// Ejecuta SQL con el protocolo simple: el servidor devuelve cada valor como
+/// texto, sea del tipo que sea, y acepta varias sentencias juntas.
+pub(crate) async fn query_text(client: &Client, query: &str) -> Result<TextResult, String> {
+    // Ese protocolo no informa los tipos, así que se piden aparte. Las dos
+    // operaciones salen juntas y no suman otra ida y vuelta.
+    let (statement, messages) = if sql::statement_count(query) == 1 {
+        let (statement, messages) = tokio::join!(client.prepare(query), client.simple_query(query));
+        (Some(statement), messages)
+    } else {
+        (None, client.simple_query(query).await)
+    };
+    let messages = match (messages, &statement) {
+        (Ok(messages), _) => messages,
+        // En una transacción, si `prepare` falla primero la consulta solo informa
+        // que la transacción está abortada: el error útil es el de `prepare`.
+        (Err(e), Some(Err(first))) if is_aborted(&e) => return Err(describe_error(first)),
+        (Err(e), _) => return Err(describe_error(&e)),
+    };
+
+    let mut result = TextResult {
+        columns: Vec::new(),
+        types: match &statement {
+            Some(Ok(s)) => s.columns().iter().map(|c| c.type_().clone()).collect(),
+            _ => Vec::new(),
+        },
+        rows: Vec::new(),
+        affected: 0,
+    };
+    let mut returns_rows = false;
+    for message in messages {
+        match message {
+            SimpleQueryMessage::RowDescription(columns) => {
+                // Con varias consultas se muestra el último resultado.
+                returns_rows = true;
+                result.columns = columns.iter().map(|c| c.name().to_string()).collect();
+                result.rows.clear();
+            }
+            SimpleQueryMessage::Row(row) => result.rows.push(
+                (0..row.len())
+                    .map(|i| row.get(i).map(str::to_string))
+                    .collect(),
+            ),
+            SimpleQueryMessage::CommandComplete(count) => {
+                if !returns_rows {
+                    result.affected += count;
+                }
+                returns_rows = false;
+            }
+            _ => {}
+        }
+    }
+    if result.types.len() != result.columns.len() {
+        result.types.clear();
+    }
+    Ok(result)
+}
+
+fn is_aborted(error: &tokio_postgres::Error) -> bool {
+    error.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION)
+}
+
+/// Consulta de catálogo convertida a structs: Postgres arma el JSON.
+pub(crate) async fn fetch<T: DeserializeOwned>(
+    client: &Client,
+    query: &str,
+) -> Result<Vec<T>, String> {
+    let wrapped = format!("SELECT coalesce(json_agg(t), '[]')::text FROM ({query}) t");
+    let result = query_text(client, &wrapped).await?;
+    let json = result
+        .rows
+        .into_iter()
+        .next()
+        .and_then(|row| row.into_iter().next().flatten())
+        .ok_or("El servidor no devolvió datos.")?;
+    serde_json::from_str(&json).map_err(|e| format!("Respuesta inesperada del servidor: {e}"))
+}
+
+/// Tipo de objeto y columnas de su clave primaria.
+#[derive(Deserialize)]
+pub(crate) struct Relation {
+    pub kind: String,
+    pub key: Option<Vec<String>>,
+}
+
+impl Relation {
+    pub async fn load(client: &Client, table: &TableRef) -> Result<Self, String> {
+        fetch(
+            client,
+            &format!(
+                "SELECT c.relkind AS kind, (
+                    SELECT json_agg(a.attname ORDER BY k.ord)
+                    FROM pg_index i
+                    CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY k(num, ord)
+                    JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.num
+                    WHERE i.indrelid = c.oid AND i.indisprimary
+                 ) AS key
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE {}",
+                table.catalog_filter()
+            ),
+        )
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("{} no existe.", table.quoted()))
+    }
+
+    pub fn is_table(&self) -> bool {
+        self.kind == "r" || self.kind == "p"
+    }
+
+    /// Orden que no deja empates: la clave primaria o, si no hay, la posición
+    /// física. Sin eso, dos páginas pueden repetir o saltear filas.
+    pub fn stable_order(&self) -> Vec<String> {
+        match &self.key {
+            Some(key) => key.iter().map(|c| sql::quote_ident(c)).collect(),
+            None if self.kind == "r" || self.kind == "m" => vec!["ctid".to_string()],
+            None => Vec::new(),
+        }
+    }
+}
+
+pub(crate) async fn table_metadata(
+    client: &Client,
+    table: &TableRef,
+) -> Result<TableMetadata, String> {
+    let columns_query = format!(
+        "SELECT a.attname AS name,
+                format_type(a.atttypid, a.atttypmod) AS data_type,
+                t.typname AS udt_name,
+                NOT a.attnotnull AS is_nullable,
+                pg_get_expr(d.adbin, d.adrelid) AS default_value,
+                a.attidentity <> '' AS is_identity,
+                a.attidentity = 'a' AS identity_always,
+                a.attgenerated <> '' AS is_generated,
+                coalesce(a.attnum = ANY (pk.indkey::int2[]), false) AS is_primary_key,
+                EXISTS (SELECT 1 FROM pg_constraint f
+                        WHERE f.conrelid = c.oid AND f.contype = 'f'
+                          AND a.attnum = ANY (f.conkey)) AS is_foreign_key,
+                (SELECT json_agg(e.enumlabel ORDER BY e.enumsortorder)
+                 FROM pg_enum e WHERE e.enumtypid = t.oid) AS enum_values
+         FROM pg_class c
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+         JOIN pg_type t ON t.oid = a.atttypid
+         LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+         LEFT JOIN pg_index pk ON pk.indrelid = c.oid AND pk.indisprimary
+         WHERE {}
+         ORDER BY a.attnum",
+        table.catalog_filter()
+    );
+    let keys_query = format!(
+        "SELECT f.conname AS name,
+                (SELECT json_agg(a.attname ORDER BY k.ord)
+                 FROM unnest(f.conkey) WITH ORDINALITY k(num, ord)
+                 JOIN pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = k.num) AS columns,
+                rn.nspname AS referenced_schema,
+                rc.relname AS referenced_table,
+                (SELECT json_agg(a.attname ORDER BY k.ord)
+                 FROM unnest(f.confkey) WITH ORDINALITY k(num, ord)
+                 JOIN pg_attribute a ON a.attrelid = f.confrelid AND a.attnum = k.num) AS referenced_columns
+         FROM pg_constraint f
+         JOIN pg_class c ON c.oid = f.conrelid
+         JOIN pg_namespace n ON n.oid = c.relnamespace
+         JOIN pg_class rc ON rc.oid = f.confrelid
+         JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+         WHERE f.contype = 'f' AND {}
+         ORDER BY f.conname",
+        table.catalog_filter()
+    );
+    let (columns, foreign_keys) =
+        tokio::try_join!(fetch(client, &columns_query), fetch(client, &keys_query))?;
+    Ok(TableMetadata {
+        columns,
+        foreign_keys,
+    })
+}
+
+/// Mensaje completo de un error de Postgres.
+pub(crate) fn describe_error(error: &tokio_postgres::Error) -> String {
+    let Some(db) = error.as_db_error() else {
+        if error.is_closed() {
+            return "Se cortó la conexión mientras se ejecutaba la consulta. No se sabe si llegó a aplicarse: revisalo antes de repetirla.".to_string();
+        }
+        let mut message = error.to_string();
+        if let Some(source) = std::error::Error::source(error) {
+            let source = source.to_string();
+            if !message.contains(&source) {
+                message = format!("{message}: {source}");
+            }
+        }
+        return message;
+    };
+    let mut message = db.message().to_string();
+    if let Some(detail) = db.detail() {
+        message.push_str(&format!("\nDetalle: {detail}"));
+    }
+    if let Some(hint) = db.hint() {
+        message.push_str(&format!("\nSugerencia: {hint}"));
+    }
+    message
+}
+
+fn describe_connect_error(error: tokio_postgres::Error) -> String {
+    let help = match error.code() {
+        Some(&SqlState::INVALID_PASSWORD) => "Usuario o contraseña incorrectos.",
+        Some(&SqlState::INVALID_CATALOG_NAME) => "La base de datos no existe en ese servidor.",
+        Some(&SqlState::TOO_MANY_CONNECTIONS) => "El servidor no acepta más conexiones.",
+        _ => "",
+    };
+    let detail = describe_error(&error);
+    let lower = detail.to_lowercase();
+    let help = match help {
+        "" if lower.contains("password missing") => "Falta la contraseña.",
+        "" if lower.contains("certificate") || lower.contains("tls") => {
+            "Falló la conexión segura (TLS). Revisá el modo SSL y el certificado del servidor."
+        }
+        "" if error.code().is_none() => {
+            "No se pudo llegar al servidor. Revisá el host, el puerto y tu conexión."
+        }
+        known => known,
+    };
+    if help.is_empty() {
+        detail
+    } else {
+        format!("{help}\n{detail}")
+    }
+}
+
+/// Valor para la pantalla. Lo que JSON no representa sin pérdida (numeric,
+/// fechas, uuid, json...) viaja como el texto exacto de Postgres.
+fn to_json(text: Option<String>, column_type: Option<&Type>) -> Value {
+    let Some(text) = text else {
+        return Value::Null;
+    };
+    match column_type {
+        Some(&Type::BOOL) => Value::Bool(text == "t"),
+        Some(&Type::INT2 | &Type::INT4 | &Type::INT8) => match text.parse::<i64>() {
+            Ok(n) if n.abs() <= MAX_SAFE_INTEGER => n.into(),
+            _ => Value::String(text),
+        },
+        Some(&Type::FLOAT4 | &Type::FLOAT8) => text
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map_or(Value::String(text), Value::Number),
+        _ => Value::String(text),
+    }
+}
+
+pub(crate) fn where_clause(filters: &[Filter]) -> Result<String, String> {
+    if filters.is_empty() {
+        return Ok(String::new());
+    }
+    let conditions = filters
+        .iter()
+        .map(|f| {
+            let column = sql::quote_ident(&f.column);
+            let value = sql::quote_literal(&f.value);
+            Ok(match f.operator.as_str() {
+                op @ ("=" | "<>" | ">" | "<" | ">=" | "<=") => format!("{column} {op} {value}"),
+                op @ ("LIKE" | "ILIKE") => format!("{column}::text {op} {value}"),
+                "CONTAINS" => format!("strpos(lower({column}::text), lower({value})) > 0"),
+                op @ ("IS NULL" | "IS NOT NULL") => format!("{column} {op}"),
+                other => return Err(format!("Operador de filtro desconocido: {other}")),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(format!(" WHERE {}", conditions.join(" AND ")))
+}
+
+fn key_condition(key: &Map<String, Value>) -> Result<String, String> {
+    if key.is_empty() {
+        return Err("La tabla no tiene clave primaria, así que no se puede ubicar la fila.".into());
+    }
+    Ok(key
+        .iter()
+        .map(|(column, value)| match value {
+            Value::Null => format!("{} IS NULL", sql::quote_ident(column)),
+            _ => format!(
+                "{} = {}",
+                sql::quote_ident(column),
+                sql::json_literal(value)
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(" AND "))
 }
 
 impl SimpleDatabase {
-    pub fn new() -> Self {
-        println!("🦀 [SimpleDB] Creating new SimpleDatabase instance");
-        Self {
-            client: Arc::new(Mutex::new(None)),
-            connection_string: None,
-        }
-    }
-
-    pub async fn connect(&mut self, connection_string: String) -> Result<(), String> {
-        println!("🦀 [SimpleDB] Connecting with connection string length: {}", connection_string.len());
-        
-        // Parse connection string
-        let config = match connection_string.parse::<tokio_postgres::Config>() {
-            Ok(config) => {
-                println!("🦀 [SimpleDB] Connection string parsed successfully");
-                config
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] Failed to parse connection string: {}", e);
-                return Err(format!("Invalid connection string: {}", e));
-            }
-        };
-
-        // Create TLS connector for SSL connections (required by Neon)
-        println!("🦀 [SimpleDB] Creating TLS connector for SSL connection...");
-        let connector = native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(false)
-            .build()
-            .map_err(|e| format!("TLS setup failed: {}", e))?;
-        let tls = MakeTlsConnector::new(connector);
-
-        // Connect to database
-        println!("🦀 [SimpleDB] Attempting to connect to PostgreSQL with TLS...");
-        match config.connect(tls).await {
-            Ok((client, connection)) => {
-                println!("🦀 [SimpleDB] PostgreSQL connection established!");
-                
-                // Spawn connection task
-                tokio::spawn(async move {
-                    if let Err(e) = connection.await {
-                        println!("🦀 [SimpleDB] Connection task error: {}", e);
-                    }
-                });
-
-                // Store client
-                println!("🦀 [SimpleDB] Storing client...");
-                let mut client_guard = self.client.lock().await;
-                *client_guard = Some(client);
-                self.connection_string = Some(connection_string);
-                
-                println!("🦀 [SimpleDB] Connection completed successfully!");
-                Ok(())
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] Connection failed: {}", e);
-                Err(format!("Connection failed: {}", e))
-            }
-        }
-    }
-
-    pub async fn disconnect(&mut self) -> Result<(), String> {
-        println!("🦀 [SimpleDB] Disconnecting...");
-        let mut client_guard = self.client.lock().await;
-        *client_guard = None;
-        self.connection_string = None;
-        println!("🦀 [SimpleDB] Disconnected successfully");
+    pub async fn connect(&self, config: Config) -> Result<(), String> {
+        let client = Arc::new(open_client(&config).await?);
+        *self.connected.write().await = Some(Connected { client, config });
+        self.in_transaction.store(false, Ordering::SeqCst);
         Ok(())
     }
 
-    pub fn is_connected(&self) -> bool {
-        // Use try_lock to avoid blocking
-        match self.client.try_lock() {
-            Ok(client_guard) => {
-                let connected = client_guard.is_some();
-                println!("🦀 [SimpleDB] is_connected: {}", connected);
-                connected
-            }
-            Err(_) => {
-                println!("🦀 [SimpleDB] is_connected: lock busy, assuming connected");
-                true // If lock is busy, assume connected
-            }
-        }
+    pub async fn disconnect(&self) {
+        *self.connected.write().await = None;
+        self.in_transaction.store(false, Ordering::SeqCst);
     }
 
-    pub async fn execute_query(&self, query: &str) -> Result<SimpleQueryResult, String> {
-        println!("🦀 [SimpleDB] execute_query called with: {}", query);
-        
-        let start_time = std::time::Instant::now();
-        
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => {
-                println!("🦀 [SimpleDB] Client found, executing query...");
-                client
-            },
-            None => {
-                println!("🦀 [SimpleDB] No client available");
-                return Err("Not connected to database".to_string());
+    pub async fn is_connected(&self) -> bool {
+        self.connected.read().await.is_some()
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        self.in_transaction.load(Ordering::SeqCst)
+    }
+
+    /// Cliente listo para usar. Si el servidor cerró la conexión (Neon lo hace por
+    /// inactividad) la vuelve a abrir. Pasa *antes* de enviar nada, por lo que
+    /// nunca se repite una consulta que ya había salido.
+    async fn client(&self) -> Result<Arc<Client>, String> {
+        match &*self.connected.read().await {
+            Some(c) if !c.client.is_closed() => return Ok(c.client.clone()),
+            Some(_) => {}
+            None => return Err(NOT_CONNECTED.to_string()),
+        }
+        let mut connected = self.connected.write().await;
+        let connected = connected.as_mut().ok_or(NOT_CONNECTED)?;
+        if connected.client.is_closed() {
+            let client = open_client(&connected.config)
+                .await
+                .map_err(|e| format!("La conexión se cortó y no se pudo restablecer.\n{e}"))?;
+            connected.client = Arc::new(client);
+            if self.in_transaction.swap(false, Ordering::SeqCst) {
+                return Err("La conexión se cortó con una transacción abierta y sus cambios se descartaron. Ya hay conexión de nuevo: empezá la transacción otra vez.".to_string());
             }
+        }
+        Ok(connected.client.clone())
+    }
+
+    pub(crate) async fn run_text(&self, query: &str) -> Result<TextResult, String> {
+        query_text(&*self.client().await?, query).await
+    }
+
+    async fn run(&self, query: &str) -> Result<QueryResult, String> {
+        let start = Instant::now();
+        let text = self.run_text(query).await?;
+        let row_count = text.rows.len();
+        let types = text.types;
+        Ok(QueryResult {
+            column_types: types.iter().map(|t| t.name().to_string()).collect(),
+            rows: text
+                .rows
+                .into_iter()
+                .take(MAX_ROWS)
+                .map(|row| {
+                    row.into_iter()
+                        .enumerate()
+                        .map(|(i, value)| to_json(value, types.get(i)))
+                        .collect()
+                })
+                .collect(),
+            columns: text.columns,
+            row_count,
+            truncated: row_count > MAX_ROWS,
+            rows_affected: text.affected,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            query_type: String::new(),
+            pagination: None,
+        })
+    }
+
+    /// Consulta escrita por el usuario en el editor.
+    pub async fn execute_query(&self, query: &str) -> Result<QueryResult, String> {
+        if sql::statement_count(query) == 0 {
+            return Err("No hay ninguna consulta para ejecutar.".to_string());
+        }
+        if sql::has_copy_from_stdin(query) {
+            return Err(crate::export::COPY_NOT_SUPPORTED.to_string());
+        }
+        let result = self.run(query).await;
+        let open = match &result {
+            Ok(_) => sql::transaction_after(query, self.in_transaction()),
+            Err(_) => self.is_transaction_aborted().await,
+        };
+        self.in_transaction.store(open, Ordering::SeqCst);
+        let mut result = result?;
+        result.query_type = sql::analyze(query).query_type;
+        Ok(result)
+    }
+
+    /// Después de un error, o no hay transacción o quedó abortada y espera ROLLBACK.
+    async fn is_transaction_aborted(&self) -> bool {
+        let client = match &*self.connected.read().await {
+            Some(c) => c.client.clone(),
+            None => return false,
+        };
+        matches!(client.simple_query("SELECT 1").await, Err(e) if is_aborted(&e))
+    }
+
+    async fn fetch<T: DeserializeOwned>(&self, query: &str) -> Result<Vec<T>, String> {
+        fetch(&*self.client().await?, query).await
+    }
+
+    // ----- Datos de una tabla -----
+
+    pub async fn browse_table(&self, request: &BrowseRequest) -> Result<QueryResult, String> {
+        let page = request.page.max(1);
+        let page_size = request.page_size.clamp(1, MAX_ROWS);
+        let table = request.table.quoted();
+        let conditions = where_clause(&request.filters)?;
+
+        let mut order: Vec<String> = request
+            .order_by
+            .iter()
+            .map(|c| {
+                let direction = if request.descending { "DESC" } else { "ASC" };
+                format!("{} {direction}", sql::quote_ident(c))
+            })
+            .collect();
+        order.extend(
+            Relation::load(&*self.client().await?, &request.table)
+                .await?
+                .stable_order(),
+        );
+        let order = if order.is_empty() {
+            String::new()
+        } else {
+            format!(" ORDER BY {}", order.join(", "))
         };
 
-        match client.query(query, &[]).await {
-            Ok(rows) => {
-                let execution_time = start_time.elapsed().as_millis() as u64;
-                println!("🦀 [SimpleDB] Query executed successfully in {}ms, {} rows returned", execution_time, rows.len());
-                
-                // Get column names
-                let columns = if !rows.is_empty() {
-                    rows[0].columns().iter().map(|col| col.name().to_string()).collect()
-                } else {
-                    Vec::new()
-                };
+        let rows_query = format!(
+            "SELECT * FROM {table}{conditions}{order} LIMIT {page_size} OFFSET {}",
+            (page - 1) * page_size
+        );
+        let count_query = format!("SELECT count(*) FROM {table}{conditions}");
+        let (mut result, count) =
+            tokio::try_join!(self.run(&rows_query), self.run_text(&count_query))?;
 
-                // Convert rows to Vec<Vec<Value>> format
-                let mut json_rows = Vec::new();
-                for row in &rows {
-                    let mut json_row = Vec::new();
-                    for (i, column) in row.columns().iter().enumerate() {
-                        let value = match column.type_().name() {
-                            "int4" => {
-                                // Try i32 first, then i64
-                                match row.try_get::<_, Option<i32>>(i) {
-                                    Ok(Some(n)) => serde_json::Value::Number((n as i64).into()),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => {
-                                        match row.try_get::<_, Option<i64>>(i) {
-                                            Ok(Some(n)) => serde_json::Value::Number(n.into()),
-                                            Ok(None) => serde_json::Value::Null,
-                                            Err(_) => serde_json::Value::String("Error parsing int4".to_string()),
-                                        }
-                                    }
-                                }
-                            },
-                            "int8" => {
-                                match row.try_get::<_, Option<i64>>(i) {
-                                    Ok(Some(n)) => serde_json::Value::Number(n.into()),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => serde_json::Value::String("Error parsing int8".to_string()),
-                                }
-                            },
-                            "int2" => {
-                                match row.try_get::<_, Option<i16>>(i) {
-                                    Ok(Some(n)) => serde_json::Value::Number((n as i64).into()),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => serde_json::Value::String("Error parsing int2".to_string()),
-                                }
-                            },
-                            "float4" | "float8" | "numeric" => {
-                                match row.try_get::<_, Option<f64>>(i) {
-                                    Ok(Some(n)) => serde_json::Value::Number(serde_json::Number::from_f64(n).unwrap_or(serde_json::Number::from(0))),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => serde_json::Value::String("Error parsing float".to_string()),
-                                }
-                            },
-                            "bool" => {
-                                match row.try_get::<_, Option<bool>>(i) {
-                                    Ok(Some(b)) => serde_json::Value::Bool(b),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => serde_json::Value::String("Error parsing boolean".to_string()),
-                                }
-                            },
-                            "uuid" => {
-                                match row.try_get::<_, Option<String>>(i) {
-                                    Ok(Some(s)) => serde_json::Value::String(s),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => serde_json::Value::String("Error parsing UUID".to_string()),
-                                }
-                            },
-                            "timestamp" => {
-                                // Handle timestamp without timezone
-                                match row.try_get::<_, Option<chrono::NaiveDateTime>>(i) {
-                                    Ok(Some(dt)) => serde_json::Value::String(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => {
-                                        // Fallback to string parsing
-                                        match row.try_get::<_, Option<String>>(i) {
-                                            Ok(Some(s)) => serde_json::Value::String(s),
-                                            Ok(None) => serde_json::Value::Null,
-                                            Err(e) => {
-                                                println!("🦀 [SimpleDB] Warning: Failed to parse timestamp column {}: {}", column.name(), e);
-                                                serde_json::Value::String("Error parsing timestamp".to_string())
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            "timestamptz" => {
-                                // Handle timestamp with timezone
-                                match row.try_get::<_, Option<chrono::DateTime<chrono::Utc>>>(i) {
-                                    Ok(Some(dt)) => serde_json::Value::String(dt.format("%Y-%m-%d %H:%M:%S%.3f %Z").to_string()),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => {
-                                        // Try as NaiveDateTime fallback
-                                        match row.try_get::<_, Option<chrono::NaiveDateTime>>(i) {
-                                            Ok(Some(dt)) => serde_json::Value::String(dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string()),
-                                            Ok(None) => serde_json::Value::Null,
-                                            Err(_) => {
-                                                // Final fallback to string
-                                                match row.try_get::<_, Option<String>>(i) {
-                                                    Ok(Some(s)) => serde_json::Value::String(s),
-                                                    Ok(None) => serde_json::Value::Null,
-                                                    Err(e) => {
-                                                        println!("🦀 [SimpleDB] Warning: Failed to parse timestamptz column {}: {}", column.name(), e);
-                                                        serde_json::Value::String("Error parsing timestamptz".to_string())
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            "date" => {
-                                match row.try_get::<_, Option<chrono::NaiveDate>>(i) {
-                                    Ok(Some(d)) => serde_json::Value::String(d.format("%Y-%m-%d").to_string()),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => {
-                                        match row.try_get::<_, Option<String>>(i) {
-                                            Ok(Some(s)) => serde_json::Value::String(s),
-                                            Ok(None) => serde_json::Value::Null,
-                                            Err(e) => {
-                                                println!("🦀 [SimpleDB] Warning: Failed to parse date column {}: {}", column.name(), e);
-                                                serde_json::Value::String("Error parsing date".to_string())
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            "time" | "timetz" => {
-                                match row.try_get::<_, Option<chrono::NaiveTime>>(i) {
-                                    Ok(Some(t)) => serde_json::Value::String(t.format("%H:%M:%S%.3f").to_string()),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => {
-                                        match row.try_get::<_, Option<String>>(i) {
-                                            Ok(Some(s)) => serde_json::Value::String(s),
-                                            Ok(None) => serde_json::Value::Null,
-                                            Err(e) => {
-                                                println!("🦀 [SimpleDB] Warning: Failed to parse time column {}: {}", column.name(), e);
-                                                serde_json::Value::String("Error parsing time".to_string())
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            "json" | "jsonb" => {
-                                match row.try_get::<_, Option<String>>(i) {
-                                    Ok(Some(s)) => {
-                                        // Try to parse as JSON, fallback to string
-                                        match serde_json::from_str::<serde_json::Value>(&s) {
-                                            Ok(json_val) => json_val,
-                                            Err(_) => serde_json::Value::String(s),
-                                        }
-                                    },
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => serde_json::Value::String("Error parsing JSON".to_string()),
-                                }
-                            },
-                            // Handle array types
-                            type_name if type_name.starts_with("_") => {
-                                // PostgreSQL array types start with underscore
-                                match row.try_get::<_, Option<String>>(i) {
-                                    Ok(Some(s)) => {
-                                        // Try to parse as JSON array, fallback to string
-                                        if s.starts_with('{') && s.ends_with('}') {
-                                            // Convert PostgreSQL array format to JSON array
-                                            let json_array = s.replace('{', "[").replace('}', "]");
-                                            match serde_json::from_str::<serde_json::Value>(&json_array) {
-                                                Ok(arr) => arr,
-                                                Err(_) => serde_json::Value::String(s),
-                                            }
-                                        } else {
-                                            serde_json::Value::String(s)
-                                        }
-                                    },
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(e) => {
-                                        println!("🦀 [SimpleDB] Warning: Failed to parse array column {}: {}", column.name(), e);
-                                        serde_json::Value::String(format!("Error parsing array: {}", type_name))
-                                    }
-                                }
-                            },
-                            // Handle text and varchar types
-                            "text" | "varchar" | "char" | "bpchar" => {
-                                match row.try_get::<_, Option<String>>(i) {
-                                    Ok(Some(s)) => serde_json::Value::String(s),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(e) => {
-                                        println!("🦀 [SimpleDB] Warning: Failed to parse text column {}: {}", column.name(), e);
-                                        serde_json::Value::String("Error parsing text".to_string())
-                                    }
-                                }
-                            },
-                            // Handle bytea (binary data)
-                            "bytea" => {
-                                match row.try_get::<_, Option<Vec<u8>>>(i) {
-                                    Ok(Some(bytes)) => {
-                                        // Convert to base64 for JSON representation
-                                        use base64::Engine;
-                                        serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes))
-                                    },
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(_) => {
-                                        // Fallback to string
-                                        match row.try_get::<_, Option<String>>(i) {
-                                            Ok(Some(s)) => serde_json::Value::String(s),
-                                            Ok(None) => serde_json::Value::Null,
-                                            Err(e) => {
-                                                println!("🦀 [SimpleDB] Warning: Failed to parse bytea column {}: {}", column.name(), e);
-                                                serde_json::Value::String("Error parsing bytea".to_string())
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            // Handle interval type
-                            "interval" => {
-                                match row.try_get::<_, Option<String>>(i) {
-                                    Ok(Some(s)) => serde_json::Value::String(s),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(e) => {
-                                        println!("🦀 [SimpleDB] Warning: Failed to parse interval column {}: {}", column.name(), e);
-                                        serde_json::Value::String("Error parsing interval".to_string())
-                                    }
-                                }
-                            },
-                            _ => {
-                                // For custom types (enums, etc.) and other unknown types
-                                println!("🦀 [SimpleDB] Handling unknown/custom type: {} for column {}", column.type_().name(), column.name());
-                                match row.try_get::<_, Option<String>>(i) {
-                                    Ok(Some(s)) => serde_json::Value::String(s),
-                                    Ok(None) => serde_json::Value::Null,
-                                    Err(e) => {
-                                        println!("🦀 [SimpleDB] Warning: Unable to parse column {} of type {} as string: {}", column.name(), column.type_().name(), e);
-                                        // Try to get the raw value as bytes and convert to string
-                                        match row.try_get::<_, Option<Vec<u8>>>(i) {
-                                            Ok(Some(bytes)) => {
-                                                let len = bytes.len();
-                                                match String::from_utf8(bytes) {
-                                                    Ok(s) => serde_json::Value::String(s),
-                                                    Err(_) => serde_json::Value::String(format!("[Binary data: {} bytes]", len)),
-                                                }
-                                            },
-                                            Ok(None) => serde_json::Value::Null,
-                                            Err(_) => serde_json::Value::String(format!("[Unknown type: {}]", column.type_().name())),
-                                        }
-                                    }
-                                }
-                            }
-                        };
-                        json_row.push(value);
-                    }
-                    json_rows.push(json_row);
-                }
+        let total_rows = count.rows[0][0]
+            .as_deref()
+            .and_then(|n| n.parse().ok())
+            .ok_or("No se pudo contar las filas.")?;
+        result.query_type = "SELECT".to_string();
+        result.pagination = Some(Pagination {
+            current_page: page,
+            page_size,
+            total_rows,
+            has_more: ((page * page_size) as u64) < total_rows,
+        });
+        Ok(result)
+    }
 
-                let result = SimpleQueryResult {
-                    columns,
-                    rows: json_rows,
-                    row_count: rows.len(),
-                    execution_time_ms: execution_time,
-                };
-
-                println!("🦀 [SimpleDB] Query result prepared: {} columns, {} rows", result.columns.len(), result.rows.len());
-                Ok(result)
-            },
-            Err(e) => {
-                let execution_time = start_time.elapsed().as_millis() as u64;
-                println!("🦀 [SimpleDB] Query failed after {}ms: {}", execution_time, e);
-                Err(format!("Query execution failed: {}", e))
-            }
+    /// Devuelve la fila como quedó en la base, con valores normalizados y
+    /// cambios hechos por triggers, o `None` si la fila ya no existe.
+    pub async fn update_row(
+        &self,
+        table: &TableRef,
+        key: &Map<String, Value>,
+        changes: &Map<String, Value>,
+    ) -> Result<Option<Vec<Value>>, String> {
+        if changes.is_empty() {
+            return Err("No hay cambios para guardar.".to_string());
         }
+        let assignments: Vec<String> = changes
+            .iter()
+            .map(|(column, value)| {
+                format!(
+                    "{} = {}",
+                    sql::quote_ident(column),
+                    sql::json_literal(value)
+                )
+            })
+            .collect();
+        let query = format!(
+            "UPDATE {} SET {} WHERE {} RETURNING *",
+            table.quoted(),
+            assignments.join(", "),
+            key_condition(key)?
+        );
+        Ok(self.run(&query).await?.rows.into_iter().next())
     }
 
-    pub async fn build_safe_query(&self, table_name: &str, schema_name: Option<&str>) -> Result<String, String> {
-        let schema = schema_name.unwrap_or("public");
-        let query = format!("SELECT * FROM \"{}\".\"{}\" LIMIT 100", schema, table_name);
-        println!("🦀 [SimpleDB] Built safe query: {}", query);
-        Ok(query)
+    /// Las columnas que no se indican usan su valor por defecto.
+    pub async fn insert_row(
+        &self,
+        table: &TableRef,
+        values: &Map<String, Value>,
+    ) -> Result<Option<Vec<Value>>, String> {
+        let body = if values.is_empty() {
+            "DEFAULT VALUES".to_string()
+        } else {
+            let columns: Vec<_> = values.keys().map(|c| sql::quote_ident(c)).collect();
+            let literals: Vec<_> = values.values().map(sql::json_literal).collect();
+            format!("({}) VALUES ({})", columns.join(", "), literals.join(", "))
+        };
+        let query = format!("INSERT INTO {} {body} RETURNING *", table.quoted());
+        Ok(self.run(&query).await?.rows.into_iter().next())
     }
 
-    pub async fn query_table(&self, table_name: &str, schema_name: Option<&str>) -> Result<SimpleQueryResult, String> {
-        let query = self.build_safe_query(table_name, schema_name).await?;
-        self.execute_query(&query).await
+    pub async fn delete_row(
+        &self,
+        table: &TableRef,
+        key: &Map<String, Value>,
+    ) -> Result<u64, String> {
+        let query = format!(
+            "DELETE FROM {} WHERE {}",
+            table.quoted(),
+            key_condition(key)?
+        );
+        Ok(self.run_text(&query).await?.affected)
     }
+
+    // ----- Estructura -----
 
     pub async fn get_tables(&self) -> Result<Vec<TableInfo>, String> {
-        println!("🦀 [SimpleDB] get_tables called");
-        
-        let query = "
-            SELECT 
-                t.schemaname as schema,
-                t.tablename as name,
-                COALESCE(c.reltuples::bigint, 0) as estimated_row_count
-            FROM pg_tables t
-            LEFT JOIN pg_class c ON c.relname = t.tablename
-            LEFT JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
-            WHERE t.schemaname NOT IN ('information_schema', 'pg_catalog', 'pg_toast')
-            ORDER BY t.schemaname, t.tablename
-        ";
-        
-        let result = self.execute_query(query).await?;
-        println!("🦀 [SimpleDB] Found {} tables", result.rows.len());
-        
-        let mut tables = Vec::new();
-        for row in result.rows {
-            if row.len() >= 3 {
-                let schema = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "public".to_string(),
-                };
-                let name = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let row_count = match &row[2] {
-                    serde_json::Value::Number(n) => n.as_i64(),
-                    _ => None,
-                };
-                
-                tables.push(TableInfo {
-                    name,
-                    schema,
-                    row_count,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} table info objects", tables.len());
-        Ok(tables)
+        self.fetch(
+            "SELECT c.relname AS name, n.nspname AS schema,
+                    CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END AS row_count
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
+               AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%'
+             ORDER BY n.nspname, c.relname",
+        )
+        .await
     }
 
-    pub async fn get_table_columns(&self, table_name: &str, schema_name: Option<&str>) -> Result<Vec<ColumnInfo>, String> {
-        println!("🦀 [SimpleDB] get_table_columns called for table: {}", table_name);
-        
-        let schema = schema_name.unwrap_or("public");
-        let query = format!(
-            "SELECT 
-                c.column_name,
-                c.data_type,
-                c.is_nullable,
-                c.column_default,
-                c.character_maximum_length,
-                c.numeric_precision,
-                c.numeric_scale,
-                c.udt_name,
-                CASE 
-                    WHEN pk.column_name IS NOT NULL THEN true 
-                    ELSE false 
-                END as is_primary_key
-            FROM information_schema.columns c
-            LEFT JOIN (
-                SELECT ku.column_name
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage ku 
-                    ON tc.constraint_name = ku.constraint_name
-                    AND tc.table_schema = ku.table_schema
-                WHERE tc.constraint_type = 'PRIMARY KEY'
-                    AND tc.table_schema = '{}'
-                    AND tc.table_name = '{}'
-            ) pk ON c.column_name = pk.column_name
-            WHERE c.table_schema = '{}' AND c.table_name = '{}'
-            ORDER BY c.ordinal_position",
-            schema, table_name, schema, table_name
-        );
-        
-        let result = self.execute_query(&query).await?;
-        println!("🦀 [SimpleDB] Found {} columns", result.rows.len());
-        
-        let mut columns = Vec::new();
-        for row in result.rows {
-            if row.len() >= 4 {
-                let name = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let data_type = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "unknown".to_string(),
-                };
-                let is_nullable = match &row[2] {
-                    serde_json::Value::String(s) => s == "YES",
-                    _ => false,
-                };
-                let default_value = match &row[3] {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Null => None,
-                    _ => None,
-                };
-                
-                columns.push(ColumnInfo {
-                    name,
-                    data_type,
-                    is_nullable,
-                    default_value,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} column info objects", columns.len());
-        Ok(columns)
+    pub async fn get_table_metadata(&self, table: &TableRef) -> Result<TableMetadata, String> {
+        table_metadata(&*self.client().await?, table).await
     }
 
-    pub async fn get_detailed_table_columns(&self, table_name: &str, schema_name: Option<&str>) -> Result<Vec<DetailedColumnInfo>, String> {
-        println!("🦀 [SimpleDB] get_detailed_table_columns called for table: {}", table_name);
-        
-        let schema = schema_name.unwrap_or("public");
-        let query = format!(
-            "SELECT 
-                c.column_name,
-                c.data_type,
-                c.udt_name,
-                c.is_nullable,
-                c.column_default,
-                c.character_maximum_length,
-                c.numeric_precision,
-                c.numeric_scale,
-                CASE 
-                    WHEN pk.column_name IS NOT NULL THEN true 
-                    ELSE false 
-                END as is_primary_key,
-                CASE 
-                    WHEN fk.column_name IS NOT NULL THEN true 
-                    ELSE false 
-                END as is_foreign_key
-            FROM information_schema.columns c
-            LEFT JOIN (
-                SELECT ku.column_name
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage ku 
-                    ON tc.constraint_name = ku.constraint_name
-                    AND tc.table_schema = ku.table_schema
-                WHERE tc.constraint_type = 'PRIMARY KEY'
-                    AND tc.table_schema = '{}'
-                    AND tc.table_name = '{}'
-            ) pk ON c.column_name = pk.column_name
-            LEFT JOIN (
-                SELECT ku.column_name
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage ku 
-                    ON tc.constraint_name = ku.constraint_name
-                    AND tc.table_schema = ku.table_schema
-                WHERE tc.constraint_type = 'FOREIGN KEY'
-                    AND tc.table_schema = '{}'
-                    AND tc.table_name = '{}'
-            ) fk ON c.column_name = fk.column_name
-            WHERE c.table_schema = '{}' AND c.table_name = '{}'
-            ORDER BY c.ordinal_position",
-            schema, table_name, schema, table_name, schema, table_name
-        );
-        
-        let result = self.execute_query(&query).await?;
-        println!("🦀 [SimpleDB] Found {} detailed columns", result.rows.len());
-        
-        let mut columns = Vec::new();
-        for row in result.rows {
-            if row.len() >= 10 {
-                let name = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let data_type = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "unknown".to_string(),
-                };
-                let udt_name = match &row[2] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => data_type.clone(),
-                };
-                let is_nullable = match &row[3] {
-                    serde_json::Value::String(s) => s == "YES",
-                    _ => false,
-                };
-                let default_value = match &row[4] {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Null => None,
-                    _ => None,
-                };
-                let character_maximum_length = match &row[5] {
-                    serde_json::Value::Number(n) => n.as_i64().map(|n| n as i32),
-                    _ => None,
-                };
-                let numeric_precision = match &row[6] {
-                    serde_json::Value::Number(n) => n.as_i64().map(|n| n as i32),
-                    _ => None,
-                };
-                let numeric_scale = match &row[7] {
-                    serde_json::Value::Number(n) => n.as_i64().map(|n| n as i32),
-                    _ => None,
-                };
-                let is_primary_key = match &row[8] {
-                    serde_json::Value::Bool(b) => *b,
-                    _ => false,
-                };
-                let is_foreign_key = match &row[9] {
-                    serde_json::Value::Bool(b) => *b,
-                    _ => false,
-                };
-                
-                columns.push(DetailedColumnInfo {
-                    name,
-                    data_type,
-                    udt_name,
-                    is_nullable,
-                    default_value,
-                    character_maximum_length,
-                    numeric_precision,
-                    numeric_scale,
-                    is_primary_key,
-                    is_foreign_key,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} detailed column info objects", columns.len());
-        Ok(columns)
-    }
-
-    pub async fn get_enum_values(&self, enum_name: &str) -> Result<Vec<String>, String> {
-        println!("🦀 [SimpleDB] get_enum_values called for enum: {}", enum_name);
-        
-        let query = format!(
-            "SELECT enumlabel 
-            FROM pg_enum 
-            WHERE enumtypid = (
-                SELECT oid 
-                FROM pg_type 
-                WHERE typname = '{}'
-            )
-            ORDER BY enumsortorder",
-            enum_name
-        );
-        
-        let result = self.execute_query(&query).await?;
-        println!("🦀 [SimpleDB] Found {} enum values", result.rows.len());
-        
-        let mut values = Vec::new();
-        for row in result.rows {
-            if !row.is_empty() {
-                if let serde_json::Value::String(value) = &row[0] {
-                    values.push(value.clone());
-                }
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} enum values", values.len());
-        Ok(values)
-    }
-
-    pub async fn get_table_foreign_keys(&self, table_name: &str, schema_name: Option<&str>) -> Result<Vec<ForeignKeyInfo>, String> {
-        println!("🦀 [SimpleDB] get_table_foreign_keys called for table: {}", table_name);
-        
-        let schema = schema_name.unwrap_or("public");
-        let query = format!(
-            "SELECT 
-                tc.constraint_name,
-                kcu.column_name,
-                ccu.table_name AS foreign_table_name,
-                ccu.column_name AS foreign_column_name
-            FROM 
-                information_schema.table_constraints AS tc 
-                JOIN information_schema.key_column_usage AS kcu
-                  ON tc.constraint_name = kcu.constraint_name
-                  AND tc.table_schema = kcu.table_schema
-                JOIN information_schema.constraint_column_usage AS ccu
-                  ON ccu.constraint_name = tc.constraint_name
-                  AND ccu.table_schema = tc.table_schema
-            WHERE tc.constraint_type = 'FOREIGN KEY' 
-                AND tc.table_schema = '{}' 
-                AND tc.table_name = '{}'",
-            schema, table_name
-        );
-        
-        let result = self.execute_query(&query).await?;
-        println!("🦀 [SimpleDB] Found {} foreign keys", result.rows.len());
-        
-        let mut foreign_keys = Vec::new();
-        for row in result.rows {
-            if row.len() >= 4 {
-                let name = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let column_name = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let referenced_table = match &row[2] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let referenced_column = match &row[3] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                
-                foreign_keys.push(ForeignKeyInfo {
-                    name,
-                    table_name: table_name.to_string(),
-                    column_name,
-                    referenced_table,
-                    referenced_column,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} foreign key info objects", foreign_keys.len());
-        Ok(foreign_keys)
-    }
-
-    pub async fn update_row(&self, table_name: &str, schema_name: Option<&str>, primary_key_columns: &[String], primary_key_values: &[serde_json::Value], column_updates: &std::collections::HashMap<String, serde_json::Value>) -> Result<u64, String> {
-        println!("🦀 [SimpleDB] update_row called for table: {}.{}", schema_name.unwrap_or("public"), table_name);
-        
-        if primary_key_columns.is_empty() {
-            return Err("No primary key columns provided for update".to_string());
-        }
-
-        if column_updates.is_empty() {
-            return Err("No columns to update".to_string());
-        }
-
-        let schema = schema_name.unwrap_or("public");
-        
-        // Build SET clause
-        let set_clauses: Vec<String> = column_updates.iter().enumerate().map(|(i, (col, _))| {
-            format!("\"{}\" = ${}", col, primary_key_columns.len() + i + 1)
-        }).collect();
-        
-        // Build WHERE clause for primary key
-        let where_clauses: Vec<String> = primary_key_columns.iter().enumerate().map(|(i, col)| {
-            format!("\"{}\" = ${}", col, i + 1)
-        }).collect();
-
-        let query = format!(
-            "UPDATE \"{}\".\"{}\" SET {} WHERE {}",
-            schema,
-            table_name,
-            set_clauses.join(", "),
-            where_clauses.join(" AND ")
-        );
-
-        println!("🦀 [SimpleDB] Generated UPDATE query: {}", query);
-
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => client,
-            None => return Err("Not connected to database".to_string()),
-        };
-
-        // Convert values to strings for now (simplified approach)
-        let mut string_params: Vec<String> = Vec::new();
-        
-        // Add primary key values
-        for value in primary_key_values {
-            string_params.push(match value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                serde_json::Value::Null => "NULL".to_string(),
-                _ => value.to_string(),
-            });
-        }
-        
-        // Add update values
-        for (_, value) in column_updates {
-            string_params.push(match value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                serde_json::Value::Null => "NULL".to_string(),
-                _ => value.to_string(),
-            });
-        }
-
-        // For now, use a simple string replacement approach
-        let mut final_query = query;
-        for (i, param) in string_params.iter().enumerate() {
-            let placeholder = format!("${}", i + 1);
-            let replacement = if param == "NULL" {
-                "NULL".to_string()
-            } else {
-                format!("'{}'", param.replace("'", "''"))
-            };
-            final_query = final_query.replace(&placeholder, &replacement);
-        }
-
-        println!("🦀 [SimpleDB] Final UPDATE query: {}", final_query);
-
-        match client.execute(&final_query, &[]).await {
-            Ok(rows_affected) => {
-                println!("🦀 [SimpleDB] UPDATE successful, {} rows affected", rows_affected);
-                Ok(rows_affected)
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] UPDATE failed: {}", e);
-                Err(format!("UPDATE failed: {}", e))
-            }
-        }
-    }
-
-    pub async fn insert_row(&self, table_name: &str, schema_name: Option<&str>, column_values: &std::collections::HashMap<String, serde_json::Value>) -> Result<u64, String> {
-        println!("🦀 [SimpleDB] insert_row called for table: {}.{}", schema_name.unwrap_or("public"), table_name);
-        
-        if column_values.is_empty() {
-            return Err("No columns provided for insert".to_string());
-        }
-
-        let schema = schema_name.unwrap_or("public");
-        
-        let columns: Vec<String> = column_values.keys().map(|col| format!("\"{}\"", col)).collect();
-        let values: Vec<String> = column_values.values().map(|value| {
-            match value {
-                serde_json::Value::String(s) => format!("'{}'", s.replace("'", "''")),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                serde_json::Value::Null => "NULL".to_string(),
-                _ => format!("'{}'", value.to_string().replace("'", "''")),
-            }
-        }).collect();
-
-        let query = format!(
-            "INSERT INTO \"{}\".\"{}\" ({}) VALUES ({})",
-            schema,
-            table_name,
-            columns.join(", "),
-            values.join(", ")
-        );
-
-        println!("🦀 [SimpleDB] Generated INSERT query: {}", query);
-
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => client,
-            None => return Err("Not connected to database".to_string()),
-        };
-
-        match client.execute(&query, &[]).await {
-            Ok(rows_affected) => {
-                println!("🦀 [SimpleDB] INSERT successful, {} rows affected", rows_affected);
-                Ok(rows_affected)
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] INSERT failed: {}", e);
-                Err(format!("INSERT failed: {}", e))
-            }
-        }
-    }
-
-    pub async fn delete_row(&self, table_name: &str, schema_name: Option<&str>, primary_key_columns: &[String], primary_key_values: &[serde_json::Value]) -> Result<u64, String> {
-        println!("🦀 [SimpleDB] delete_row called for table: {}.{}", schema_name.unwrap_or("public"), table_name);
-        
-        if primary_key_columns.is_empty() {
-            return Err("No primary key columns provided for delete".to_string());
-        }
-
-        let schema = schema_name.unwrap_or("public");
-        
-        // Build WHERE clause for primary key
-        let where_clauses: Vec<String> = primary_key_columns.iter().enumerate().map(|(i, col)| {
-            let value_str = match &primary_key_values[i] {
-                serde_json::Value::String(s) => format!("'{}'", s.replace("'", "''")),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                serde_json::Value::Null => "NULL".to_string(),
-                _ => format!("'{}'", primary_key_values[i].to_string().replace("'", "''")),
-            };
-            format!("\"{}\" = {}", col, value_str)
-        }).collect();
-
-        let query = format!(
-            "DELETE FROM \"{}\".\"{}\" WHERE {}",
-            schema,
-            table_name,
-            where_clauses.join(" AND ")
-        );
-
-        println!("🦀 [SimpleDB] Generated DELETE query: {}", query);
-
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => client,
-            None => return Err("Not connected to database".to_string()),
-        };
-
-        match client.execute(&query, &[]).await {
-            Ok(rows_affected) => {
-                println!("🦀 [SimpleDB] DELETE successful, {} rows affected", rows_affected);
-                Ok(rows_affected)
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] DELETE failed: {}", e);
-                Err(format!("DELETE failed: {}", e))
-            }
-        }
-    }
-
-    pub async fn begin_transaction(&self) -> Result<(), String> {
-        println!("🦀 [SimpleDB] begin_transaction called");
-        
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => client,
-            None => return Err("Not connected to database".to_string()),
-        };
-
-        match client.execute("BEGIN", &[]).await {
-            Ok(_) => {
-                println!("🦀 [SimpleDB] Transaction started successfully");
-                Ok(())
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] Failed to start transaction: {}", e);
-                Err(format!("Failed to start transaction: {}", e))
-            }
-        }
-    }
-
-    pub async fn commit_transaction(&self) -> Result<(), String> {
-        println!("🦀 [SimpleDB] commit_transaction called");
-        
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => client,
-            None => return Err("Not connected to database".to_string()),
-        };
-
-        match client.execute("COMMIT", &[]).await {
-            Ok(_) => {
-                println!("🦀 [SimpleDB] Transaction committed successfully");
-                Ok(())
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] Failed to commit transaction: {}", e);
-                Err(format!("Failed to commit transaction: {}", e))
-            }
-        }
-    }
-
-    pub async fn rollback_transaction(&self) -> Result<(), String> {
-        println!("🦀 [SimpleDB] rollback_transaction called");
-        
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => client,
-            None => return Err("Not connected to database".to_string()),
-        };
-
-        match client.execute("ROLLBACK", &[]).await {
-            Ok(_) => {
-                println!("🦀 [SimpleDB] Transaction rolled back successfully");
-                Ok(())
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] Failed to rollback transaction: {}", e);
-                Err(format!("Failed to rollback transaction: {}", e))
-            }
-        }
-    }
-
-    pub async fn execute_transaction(&self, operations: Vec<serde_json::Value>) -> Result<Vec<u64>, String> {
-        println!("🦀 [SimpleDB] execute_transaction called with {} operations", operations.len());
-        
-        // Start transaction
-        self.begin_transaction().await?;
-        
-        let mut results = Vec::new();
-        
-        // Execute each operation
-        for (index, operation) in operations.iter().enumerate() {
-            println!("🦀 [SimpleDB] Executing operation {}: {:?}", index + 1, operation);
-            
-            match self.execute_single_operation(operation).await {
-                Ok(rows_affected) => {
-                    results.push(rows_affected);
-                    println!("🦀 [SimpleDB] Operation {} completed, {} rows affected", index + 1, rows_affected);
-                },
-                Err(e) => {
-                    println!("🦀 [SimpleDB] Operation {} failed: {}, rolling back transaction", index + 1, e);
-                    // Rollback on any error
-                    if let Err(rollback_err) = self.rollback_transaction().await {
-                        println!("🦀 [SimpleDB] Rollback also failed: {}", rollback_err);
-                        return Err(format!("Operation failed: {}. Rollback also failed: {}", e, rollback_err));
-                    }
-                    return Err(format!("Transaction rolled back due to error in operation {}: {}", index + 1, e));
-                }
-            }
-        }
-        
-        // Commit transaction if all operations succeeded
-        match self.commit_transaction().await {
-            Ok(_) => {
-                println!("🦀 [SimpleDB] Transaction committed successfully with {} operations", operations.len());
-                Ok(results)
-            },
-            Err(e) => {
-                println!("🦀 [SimpleDB] Failed to commit transaction: {}", e);
-                // Try to rollback
-                if let Err(rollback_err) = self.rollback_transaction().await {
-                    println!("🦀 [SimpleDB] Rollback after commit failure also failed: {}", rollback_err);
-                }
-                Err(format!("Failed to commit transaction: {}", e))
-            }
-        }
-    }
-
-    async fn execute_single_operation(&self, operation: &serde_json::Value) -> Result<u64, String> {
-        let op_type = operation.get("type")
-            .and_then(|v| v.as_str())
-            .ok_or("Operation missing 'type' field")?;
-
-        match op_type {
-            "update" => {
-                let table_name = operation.get("table_name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("Update operation missing 'table_name'")?;
-                
-                let schema_name = operation.get("schema_name")
-                    .and_then(|v| v.as_str());
-                
-                let primary_key_columns: Vec<String> = operation.get("primary_key_columns")
-                    .and_then(|v| v.as_array())
-                    .ok_or("Update operation missing 'primary_key_columns'")?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-                
-                let primary_key_values: Vec<serde_json::Value> = operation.get("primary_key_values")
-                    .and_then(|v| v.as_array())
-                    .ok_or("Update operation missing 'primary_key_values'")?
-                    .clone();
-                
-                let column_updates: std::collections::HashMap<String, serde_json::Value> = operation.get("column_updates")
-                    .and_then(|v| v.as_object())
-                    .ok_or("Update operation missing 'column_updates'")?
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-
-                self.update_row(table_name, schema_name, &primary_key_columns, &primary_key_values, &column_updates).await
-            },
-            "insert" => {
-                let table_name = operation.get("table_name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("Insert operation missing 'table_name'")?;
-                
-                let schema_name = operation.get("schema_name")
-                    .and_then(|v| v.as_str());
-                
-                let column_values: std::collections::HashMap<String, serde_json::Value> = operation.get("column_values")
-                    .and_then(|v| v.as_object())
-                    .ok_or("Insert operation missing 'column_values'")?
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
-
-                self.insert_row(table_name, schema_name, &column_values).await
-            },
-            "delete" => {
-                let table_name = operation.get("table_name")
-                    .and_then(|v| v.as_str())
-                    .ok_or("Delete operation missing 'table_name'")?;
-                
-                let schema_name = operation.get("schema_name")
-                    .and_then(|v| v.as_str());
-                
-                let primary_key_columns: Vec<String> = operation.get("primary_key_columns")
-                    .and_then(|v| v.as_array())
-                    .ok_or("Delete operation missing 'primary_key_columns'")?
-                    .iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect();
-                
-                let primary_key_values: Vec<serde_json::Value> = operation.get("primary_key_values")
-                    .and_then(|v| v.as_array())
-                    .ok_or("Delete operation missing 'primary_key_values'")?
-                    .clone();
-
-                self.delete_row(table_name, schema_name, &primary_key_columns, &primary_key_values).await
-            },
-            _ => Err(format!("Unknown operation type: {}", op_type))
-        }
-    }
-
-    // Export functionality
-    pub async fn export_table_as_sql(&self, table_name: &str, schema_name: Option<&str>, sql_type: &str) -> Result<String, String> {
-        println!("🦀 [SimpleDB] export_table_as_sql called for table: {}", table_name);
-        
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => client,
-            None => return Err("Not connected to database".to_string()),
-        };
-
-        let schema = schema_name.unwrap_or("public");
-        let full_table_name = format!("\"{}\".\"{}\"", schema, table_name);
-
-        match sql_type {
-            "INSERT" => {
-                // Get table structure first
-                let columns_query = format!(
-                    "SELECT column_name, data_type, is_nullable, column_default 
-                     FROM information_schema.columns 
-                     WHERE table_name = '{}' AND table_schema = '{}' 
-                     ORDER BY ordinal_position",
-                    table_name, schema
-                );
-
-                let column_rows = client.query(&columns_query, &[]).await
-                    .map_err(|e| format!("Failed to get table structure: {}", e))?;
-
-                if column_rows.is_empty() {
-                    return Err(format!("Table '{}' not found", table_name));
-                }
-
-                let columns: Vec<String> = column_rows.iter()
-                    .map(|row| row.get::<_, String>(0))
-                    .collect();
-
-                // Get all data from the table
-                let data_query = format!("SELECT * FROM {}", full_table_name);
-                let data_rows = client.query(&data_query, &[]).await
-                    .map_err(|e| format!("Failed to get table data: {}", e))?;
-
-                let mut sql_statements = Vec::new();
-                
-                // Add header comment
-                sql_statements.push(format!("-- SQL Export for table {}", full_table_name));
-                sql_statements.push(format!("-- Generated on: {}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
-                sql_statements.push(format!("-- Total rows: {}", data_rows.len()));
-                sql_statements.push("".to_string());
-
-                // Generate INSERT statements
-                for row in &data_rows {
-                    let mut values = Vec::new();
-                    for (i, column) in row.columns().iter().enumerate() {
-                        let value = match column.type_().name() {
-                            "int4" | "int8" => {
-                                match row.try_get::<_, Option<i64>>(i) {
-                                    Ok(Some(n)) => n.to_string(),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => "NULL".to_string(),
-                                }
-                            },
-                            "float4" | "float8" | "numeric" => {
-                                match row.try_get::<_, Option<f64>>(i) {
-                                    Ok(Some(n)) => n.to_string(),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => "NULL".to_string(),
-                                }
-                            },
-                            "bool" => {
-                                match row.try_get::<_, Option<bool>>(i) {
-                                    Ok(Some(b)) => b.to_string(),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => "NULL".to_string(),
-                                }
-                            },
-                            "timestamp" | "timestamptz" => {
-                                match row.try_get::<_, Option<chrono::DateTime<chrono::Utc>>>(i) {
-                                    Ok(Some(dt)) => format!("'{}'", dt.format("%Y-%m-%d %H:%M:%S%.3f")),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => {
-                                        // Fallback to string representation
-                                        match row.try_get::<_, Option<String>>(i) {
-                                            Ok(Some(s)) => format!("'{}'", s.replace('\'', "''")),
-                                            Ok(None) => "NULL".to_string(),
-                                            Err(_) => "NULL".to_string(),
-                                        }
-                                    }
-                                }
-                            },
-                            _ => {
-                                // Default to string handling
-                                match row.try_get::<_, Option<String>>(i) {
-                                    Ok(Some(s)) => format!("'{}'", s.replace('\'', "''")),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => "NULL".to_string(),
-                                }
-                            }
-                        };
-                        values.push(value);
-                    }
-
-                    let column_names = columns.iter()
-                        .map(|c| format!("\"{}\"", c))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    
-                    let insert_statement = format!(
-                        "INSERT INTO {} ({}) VALUES ({});",
-                        full_table_name,
-                        column_names,
-                        values.join(", ")
-                    );
-                    sql_statements.push(insert_statement);
-                }
-
-                Ok(sql_statements.join("\n"))
-            },
-            "SEED" => {
-                // Generate INSERT statements with seed-specific header
-                let columns_query = format!(
-                    "SELECT column_name, data_type, is_nullable, column_default 
-                     FROM information_schema.columns 
-                     WHERE table_name = '{}' AND table_schema = '{}' 
-                     ORDER BY ordinal_position",
-                    table_name, schema
-                );
-
-                let column_rows = client.query(&columns_query, &[]).await
-                    .map_err(|e| format!("Failed to get table structure: {}", e))?;
-
-                if column_rows.is_empty() {
-                    return Err(format!("Table '{}' not found", table_name));
-                }
-
-                let columns: Vec<String> = column_rows.iter()
-                    .map(|row| row.get::<_, String>(0))
-                    .collect();
-
-                // Get all data from the table
-                let data_query = format!("SELECT * FROM {}", full_table_name);
-                let data_rows = client.query(&data_query, &[]).await
-                    .map_err(|e| format!("Failed to get table data: {}", e))?;
-
-                let mut sql_statements = Vec::new();
-                
-                // Add seed-specific header
-                sql_statements.push(format!("-- SEED DATA for table {}", full_table_name));
-                sql_statements.push("-- This file contains seed data for development/testing".to_string());
-                sql_statements.push("-- Run this script to populate the table with initial data".to_string());
-                sql_statements.push(format!("-- Generated on: {}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
-                sql_statements.push(format!("-- Total rows: {}", data_rows.len()));
-                sql_statements.push("".to_string());
-
-                // Generate INSERT statements (same logic as INSERT case)
-                for row in &data_rows {
-                    let mut values = Vec::new();
-                    for (i, column) in row.columns().iter().enumerate() {
-                        let value = match column.type_().name() {
-                            "int4" | "int8" => {
-                                match row.try_get::<_, Option<i64>>(i) {
-                                    Ok(Some(n)) => n.to_string(),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => "NULL".to_string(),
-                                }
-                            },
-                            "float4" | "float8" | "numeric" => {
-                                match row.try_get::<_, Option<f64>>(i) {
-                                    Ok(Some(n)) => n.to_string(),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => "NULL".to_string(),
-                                }
-                            },
-                            "bool" => {
-                                match row.try_get::<_, Option<bool>>(i) {
-                                    Ok(Some(b)) => b.to_string(),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => "NULL".to_string(),
-                                }
-                            },
-                            "timestamp" | "timestamptz" => {
-                                match row.try_get::<_, Option<chrono::DateTime<chrono::Utc>>>(i) {
-                                    Ok(Some(dt)) => format!("'{}'", dt.format("%Y-%m-%d %H:%M:%S%.3f")),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => {
-                                        // Fallback to string representation
-                                        match row.try_get::<_, Option<String>>(i) {
-                                            Ok(Some(s)) => format!("'{}'", s.replace('\'', "''")),
-                                            Ok(None) => "NULL".to_string(),
-                                            Err(_) => "NULL".to_string(),
-                                        }
-                                    }
-                                }
-                            },
-                            _ => {
-                                // Default to string handling
-                                match row.try_get::<_, Option<String>>(i) {
-                                    Ok(Some(s)) => format!("'{}'", s.replace('\'', "''")),
-                                    Ok(None) => "NULL".to_string(),
-                                    Err(_) => "NULL".to_string(),
-                                }
-                            }
-                        };
-                        values.push(value);
-                    }
-
-                    let column_names = columns.iter()
-                        .map(|c| format!("\"{}\"", c))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    
-                    let insert_statement = format!(
-                        "INSERT INTO {} ({}) VALUES ({});",
-                        full_table_name,
-                        column_names,
-                        values.join(", ")
-                    );
-                    sql_statements.push(insert_statement);
-                }
-
-                Ok(sql_statements.join("\n"))
-            },
-            "FULL_BACKUP" => {
-                // Include table structure + data
-                let mut sql_statements = Vec::new();
-                
-                // Add header
-                sql_statements.push(format!("-- FULL BACKUP for table {}", full_table_name));
-                sql_statements.push(format!("-- Generated on: {}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
-                sql_statements.push("".to_string());
-
-                // Get table creation statement (simplified version)
-                let create_table_query = format!(
-                    "SELECT 
-                        'CREATE TABLE IF NOT EXISTS {}.' || table_name || ' (' ||
-                        string_agg(
-                            column_name || ' ' || 
-                            CASE 
-                                WHEN data_type = 'character varying' THEN 'VARCHAR(' || character_maximum_length || ')'
-                                WHEN data_type = 'character' THEN 'CHAR(' || character_maximum_length || ')'
-                                WHEN data_type = 'numeric' THEN 'NUMERIC(' || numeric_precision || ',' || numeric_scale || ')'
-                                ELSE UPPER(data_type)
-                            END ||
-                            CASE WHEN is_nullable = 'NO' THEN ' NOT NULL' ELSE '' END ||
-                            CASE WHEN column_default IS NOT NULL THEN ' DEFAULT ' || column_default ELSE '' END,
-                            ', '
-                        ) || ');' as create_statement
-                    FROM information_schema.columns 
-                    WHERE table_name = '{}' AND table_schema = '{}'
-                    GROUP BY table_name",
-                    schema, table_name, schema
-                );
-
-                match client.query(&create_table_query, &[]).await {
-                    Ok(rows) => {
-                        if let Some(row) = rows.first() {
-                            if let Ok(create_stmt) = row.try_get::<_, String>(0) {
-                                sql_statements.push("-- Table structure".to_string());
-                                sql_statements.push(create_stmt);
-                                sql_statements.push("".to_string());
-                            }
-                        }
-                    },
-                    Err(e) => {
-                        println!("Warning: Could not generate CREATE TABLE statement: {}", e);
-                    }
-                }
-
-                // Add data
-                sql_statements.push("-- Table data".to_string());
-                let data_sql = Box::pin(self.export_table_as_sql(table_name, schema_name, "INSERT")).await?;
-                sql_statements.push(data_sql);
-
-                Ok(sql_statements.join("\n"))
-            },
-            _ => Err(format!("Unknown SQL export type: {}", sql_type))
-        }
-    }
-
-    // Import functionality
-    pub async fn import_sql_data(&self, sql_content: &str, table_name: Option<&str>, schema_name: Option<&str>, truncate_before: bool) -> Result<(usize, Vec<String>), String> {
-        println!("🦀 [SimpleDB] import_sql_data called");
-        
-        let client_guard = self.client.lock().await;
-        let client = match client_guard.as_ref() {
-            Some(client) => client,
-            None => return Err("Not connected to database".to_string()),
-        };
-
-        let mut rows_imported = 0;
-        let mut errors = Vec::new();
-
-        // If truncate_before is true and table_name is provided, truncate the table
-        if truncate_before {
-            if let Some(table) = table_name {
-                let schema = schema_name.unwrap_or("public");
-                let truncate_query = format!("TRUNCATE TABLE \"{}\".\"{}\" RESTART IDENTITY CASCADE", schema, table);
-                
-                match client.execute(&truncate_query, &[]).await {
-                    Ok(_) => println!("🦀 [SimpleDB] Table truncated successfully"),
-                    Err(e) => {
-                        let error_msg = format!("Failed to truncate table: {}", e);
-                        println!("🦀 [SimpleDB] {}", error_msg);
-                        errors.push(error_msg);
-                    }
-                }
-            }
-        }
-
-        // Split SQL content into individual statements
-        let statements: Vec<&str> = sql_content
-            .split(';')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty() && !s.starts_with("--"))
-            .collect();
-
-        println!("🦀 [SimpleDB] Found {} SQL statements to execute", statements.len());
-
-        // Execute each statement
-        for (i, statement) in statements.iter().enumerate() {
-            if statement.trim().is_empty() {
-                continue;
-            }
-
-            println!("🦀 [SimpleDB] Executing statement {}: {}", i + 1, &statement[..std::cmp::min(100, statement.len())]);
-            
-            match client.execute(*statement, &[]).await {
-                Ok(affected_rows) => {
-                    rows_imported += affected_rows as usize;
-                    println!("🦀 [SimpleDB] Statement {} executed successfully, {} rows affected", i + 1, affected_rows);
-                },
-                Err(e) => {
-                    let error_msg = format!("Statement {}: {}", i + 1, e);
-                    println!("🦀 [SimpleDB] Error executing statement {}: {}", i + 1, e);
-                    errors.push(error_msg);
-                }
-            }
-        }
-
-        println!("🦀 [SimpleDB] Import completed: {} rows imported, {} errors", rows_imported, errors.len());
-        Ok((rows_imported, errors))
-    }
-
-    pub async fn export_query_result_as_sql(&self, query_result: &SimpleQueryResult, table_name: &str, schema_name: Option<&str>) -> Result<String, String> {
-        println!("🦀 [SimpleDB] export_query_result_as_sql called");
-        
-        let schema = schema_name.unwrap_or("public");
-        let full_table_name = format!("\"{}\".\"{}\"", schema, table_name);
-
-        let mut sql_statements = Vec::new();
-        
-        // Add header comment
-        sql_statements.push(format!("-- SQL Export for query result"));
-        sql_statements.push(format!("-- Target table: {}", full_table_name));
-        sql_statements.push(format!("-- Generated on: {}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")));
-        sql_statements.push(format!("-- Total rows: {}", query_result.rows.len()));
-        sql_statements.push("".to_string());
-
-        // Generate INSERT statements
-        for row in &query_result.rows {
-            let mut values = Vec::new();
-            for value in row {
-                let sql_value = match value {
-                    serde_json::Value::Null => "NULL".to_string(),
-                    serde_json::Value::Bool(b) => b.to_string(),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-                    _ => format!("'{}'", value.to_string().replace('\'', "''"))
-                };
-                values.push(sql_value);
-            }
-
-            let column_names = query_result.columns.iter()
-                .map(|c| format!("\"{}\"", c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            
-            let insert_statement = format!(
-                "INSERT INTO {} ({}) VALUES ({});",
-                full_table_name,
-                column_names,
-                values.join(", ")
-            );
-            sql_statements.push(insert_statement);
-        }
-
-        Ok(sql_statements.join("\n"))
-    }
-
-    pub async fn get_table_indexes(&self, table_name: &str, schema_name: Option<&str>) -> Result<Vec<IndexInfo>, String> {
-        println!("🦀 [SimpleDB] get_table_indexes called for table: {}", table_name);
-        
-        let schema = schema_name.unwrap_or("public");
-        let query = format!(
-            "SELECT 
-                i.indexname as name,
-                i.tablename as table_name,
-                i.schemaname as schema_name,
-                i.indexdef as definition,
-                CASE 
-                    WHEN i.indexdef LIKE '%UNIQUE%' THEN true 
-                    ELSE false 
-                END as is_unique,
-                CASE 
-                    WHEN c.contype = 'p' THEN true 
-                    ELSE false 
-                END as is_primary,
-                am.amname as index_type,
-                pg_relation_size(quote_ident(i.schemaname)||'.'||quote_ident(i.indexname)) as size_bytes
-            FROM pg_indexes i
-            LEFT JOIN pg_class pc ON pc.relname = i.indexname
-            LEFT JOIN pg_am am ON pc.relam = am.oid
-            LEFT JOIN pg_constraint c ON c.conname = i.indexname AND c.contype = 'p'
-            WHERE i.schemaname = '{}' AND i.tablename = '{}'
-            ORDER BY i.indexname",
-            schema, table_name
-        );
-        
-        let result = self.execute_query(&query).await?;
-        println!("🦀 [SimpleDB] Found {} indexes", result.rows.len());
-        
-        let mut indexes = Vec::new();
-        for row in result.rows {
-            if row.len() >= 8 {
-                let name = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let table_name = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let schema_name = match &row[2] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "public".to_string(),
-                };
-                let definition = match &row[3] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "".to_string(),
-                };
-                let is_unique = match &row[4] {
-                    serde_json::Value::Bool(b) => *b,
-                    _ => false,
-                };
-                let is_primary = match &row[5] {
-                    serde_json::Value::Bool(b) => *b,
-                    _ => false,
-                };
-                let index_type = match &row[6] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "btree".to_string(),
-                };
-                let size_bytes = match &row[7] {
-                    serde_json::Value::Number(n) => n.as_u64(),
-                    _ => None,
-                };
-                
-                // Extract columns from definition
-                let columns = extract_columns_from_index_definition(&definition);
-                
-                indexes.push(IndexInfo {
-                    name,
-                    table_name,
-                    schema_name,
-                    columns,
-                    is_unique,
-                    is_primary,
-                    index_type,
-                    definition,
-                    size_bytes,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} index info objects", indexes.len());
-        Ok(indexes)
-    }
-
-    pub async fn get_all_indexes(&self) -> Result<Vec<IndexInfo>, String> {
-        println!("🦀 [SimpleDB] get_all_indexes called");
-        
-        let query = "
-            SELECT 
-                i.indexname as name,
-                i.tablename as table_name,
-                i.schemaname as schema_name,
-                i.indexdef as definition,
-                CASE 
-                    WHEN i.indexdef LIKE '%UNIQUE%' THEN true 
-                    ELSE false 
-                END as is_unique,
-                CASE 
-                    WHEN c.contype = 'p' THEN true 
-                    ELSE false 
-                END as is_primary,
-                am.amname as index_type,
-                pg_relation_size(quote_ident(i.schemaname)||'.'||quote_ident(i.indexname)) as size_bytes
-            FROM pg_indexes i
-            LEFT JOIN pg_class pc ON pc.relname = i.indexname
-            LEFT JOIN pg_am am ON pc.relam = am.oid
-            LEFT JOIN pg_constraint c ON c.conname = i.indexname AND c.contype = 'p'
-            WHERE i.schemaname NOT IN ('information_schema', 'pg_catalog', 'pg_toast')
-            ORDER BY i.schemaname, i.tablename, i.indexname
-        ";
-        
-        let result = self.execute_query(query).await?;
-        println!("🦀 [SimpleDB] Found {} total indexes", result.rows.len());
-        
-        let mut indexes = Vec::new();
-        for row in result.rows {
-            if row.len() >= 8 {
-                let name = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let table_name = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let schema_name = match &row[2] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "public".to_string(),
-                };
-                let definition = match &row[3] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "".to_string(),
-                };
-                let is_unique = match &row[4] {
-                    serde_json::Value::Bool(b) => *b,
-                    _ => false,
-                };
-                let is_primary = match &row[5] {
-                    serde_json::Value::Bool(b) => *b,
-                    _ => false,
-                };
-                let index_type = match &row[6] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "btree".to_string(),
-                };
-                let size_bytes = match &row[7] {
-                    serde_json::Value::Number(n) => n.as_u64(),
-                    _ => None,
-                };
-                
-                // Extract columns from definition
-                let columns = extract_columns_from_index_definition(&definition);
-                
-                indexes.push(IndexInfo {
-                    name,
-                    table_name,
-                    schema_name,
-                    columns,
-                    is_unique,
-                    is_primary,
-                    index_type,
-                    definition,
-                    size_bytes,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} index info objects", indexes.len());
-        Ok(indexes)
+    pub async fn get_table_indexes(&self, table: &TableRef) -> Result<Vec<IndexInfo>, String> {
+        self.fetch(&format!(
+            "SELECT ic.relname AS name, c.relname AS table_name, n.nspname AS schema_name,
+                    (SELECT json_agg(pg_get_indexdef(i.indexrelid, k::int, true) ORDER BY k)
+                     FROM generate_series(1, i.indnkeyatts) k) AS columns,
+                    i.indisunique AS is_unique, i.indisprimary AS is_primary,
+                    am.amname AS index_type,
+                    pg_get_indexdef(i.indexrelid) AS definition,
+                    pg_relation_size(i.indexrelid) AS size_bytes
+             FROM pg_index i
+             JOIN pg_class ic ON ic.oid = i.indexrelid
+             JOIN pg_am am ON am.oid = ic.relam
+             JOIN pg_class c ON c.oid = i.indrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE {}
+             ORDER BY i.indisprimary DESC, ic.relname",
+            table.catalog_filter()
+        ))
+        .await
     }
 
     pub async fn get_views(&self) -> Result<Vec<ViewInfo>, String> {
-        println!("🦀 [SimpleDB] get_views called");
-        
-        let query = "
-            SELECT 
-                v.table_name as name,
-                v.table_schema as schema,
-                v.view_definition as definition,
-                v.is_updatable,
-                v.check_option
-            FROM information_schema.views v
-            WHERE v.table_schema NOT IN ('information_schema', 'pg_catalog')
-            ORDER BY v.table_schema, v.table_name
-        ";
-        
-        let result = self.execute_query(query).await?;
-        println!("🦀 [SimpleDB] Found {} views", result.rows.len());
-        
-        let mut views = Vec::new();
-        for row in result.rows {
-            if row.len() >= 5 {
-                let name = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let schema = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "public".to_string(),
-                };
-                let definition = match &row[2] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "".to_string(),
-                };
-                let is_updatable = match &row[3] {
-                    serde_json::Value::String(s) => s == "YES",
-                    _ => false,
-                };
-                let check_option = match &row[4] {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Null => None,
-                    _ => None,
-                };
-                
-                views.push(ViewInfo {
-                    name,
-                    schema,
-                    definition,
-                    is_updatable,
-                    check_option,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} view info objects", views.len());
-        Ok(views)
+        self.fetch(
+            "SELECT c.relname AS name, n.nspname AS schema,
+                    pg_get_viewdef(c.oid, true) AS definition,
+                    c.relkind = 'm' AS is_materialized,
+                    CASE WHEN c.relkind = 'm' THEN pg_total_relation_size(c.oid) END AS size_bytes
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('v', 'm')
+               AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%'
+             ORDER BY n.nspname, c.relname",
+        )
+        .await
     }
 
+    /// Funciones y procedimientos propios (no los que instalan las extensiones).
     pub async fn get_stored_procedures(&self) -> Result<Vec<StoredProcedureInfo>, String> {
-        println!("🦀 [SimpleDB] get_stored_procedures called");
-        
-        let query = "
-            SELECT 
-                p.proname as name,
-                n.nspname as schema,
-                l.lanname as language,
-                pg_get_function_result(p.oid) as return_type,
-                pg_get_function_arguments(p.oid) as argument_types,
-                pg_get_functiondef(p.oid) as definition,
-                p.prosecdef as is_security_definer
-            FROM pg_proc p
-            JOIN pg_namespace n ON p.pronamespace = n.oid
-            JOIN pg_language l ON p.prolang = l.oid
-            WHERE n.nspname NOT IN ('information_schema', 'pg_catalog', 'pg_toast')
-                AND p.prokind IN ('f', 'p') -- functions and procedures
-            ORDER BY n.nspname, p.proname
-        ";
-        
-        let result = self.execute_query(query).await?;
-        println!("🦀 [SimpleDB] Found {} stored procedures/functions", result.rows.len());
-        
-        let mut procedures = Vec::new();
-        for row in result.rows {
-            if row.len() >= 7 {
-                let name = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let schema = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "public".to_string(),
-                };
-                let language = match &row[2] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "sql".to_string(),
-                };
-                let return_type = match &row[3] {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Null => None,
-                    _ => None,
-                };
-                let argument_types_str = match &row[4] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "".to_string(),
-                };
-                let definition = match &row[5] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "".to_string(),
-                };
-                let is_security_definer = match &row[6] {
-                    serde_json::Value::Bool(b) => *b,
-                    _ => false,
-                };
-                
-                // Parse argument types
-                let argument_types = if argument_types_str.is_empty() {
-                    Vec::new()
-                } else {
-                    argument_types_str.split(',').map(|s| s.trim().to_string()).collect()
-                };
-                
-                procedures.push(StoredProcedureInfo {
-                    name,
-                    schema,
-                    language,
-                    return_type,
-                    argument_types,
-                    definition,
-                    is_security_definer,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} stored procedure info objects", procedures.len());
-        Ok(procedures)
+        self.fetch(
+            "SELECT p.proname AS name, n.nspname AS schema, l.lanname AS language,
+                    p.prokind = 'p' AS is_procedure,
+                    pg_get_function_result(p.oid) AS return_type,
+                    pg_get_function_arguments(p.oid) AS arguments,
+                    pg_get_functiondef(p.oid) AS definition
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+             JOIN pg_language l ON l.oid = p.prolang
+             WHERE p.prokind IN ('f', 'p')
+               AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%'
+               AND NOT EXISTS (SELECT 1 FROM pg_depend d
+                               WHERE d.classid = 'pg_proc'::regclass
+                                 AND d.objid = p.oid AND d.deptype = 'e')
+             ORDER BY n.nspname, p.proname",
+        )
+        .await
     }
 
-    pub async fn get_materialized_views(&self) -> Result<Vec<MaterializedViewInfo>, String> {
-        println!("🦀 [SimpleDB] get_materialized_views called");
-        
-        let query = "
-            SELECT 
-                mv.matviewname as name,
-                mv.schemaname as schema,
-                pg_get_viewdef(c.oid) as definition,
-                mv.ispopulated as is_populated,
-                pg_total_relation_size(c.oid) as size_bytes,
-                c.reltuples::bigint as row_count
-            FROM pg_matviews mv
-            LEFT JOIN pg_class c ON c.relname = mv.matviewname
-            LEFT JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = mv.schemaname
-            WHERE mv.schemaname NOT IN ('information_schema', 'pg_catalog', 'pg_toast')
-            ORDER BY mv.schemaname, mv.matviewname
-        ";
-        
-        let result = self.execute_query(query).await?;
-        println!("🦀 [SimpleDB] Found {} materialized views", result.rows.len());
-        
-        let mut materialized_views = Vec::new();
-        for row in result.rows {
-            if row.len() >= 6 {
-                let name = match &row[0] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => continue,
-                };
-                let schema = match &row[1] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => "public".to_string(),
-                };
-                let definition = match &row[2] {
-                    serde_json::Value::String(s) => s.clone(),
-                    _ => String::new(),
-                };
-                let is_populated = match &row[3] {
-                    serde_json::Value::Bool(b) => *b,
-                    _ => false,
-                };
-                let size_bytes = match &row[4] {
-                    serde_json::Value::Number(n) => n.as_u64(),
-                    _ => None,
-                };
-                let row_count = match &row[5] {
-                    serde_json::Value::Number(n) => n.as_i64(),
-                    _ => None,
-                };
-                
-                materialized_views.push(MaterializedViewInfo {
-                    name,
-                    schema,
-                    definition,
-                    is_populated,
-                    size_bytes,
-                    row_count,
-                });
-            }
-        }
-        
-        println!("🦀 [SimpleDB] Parsed {} materialized view info objects", materialized_views.len());
-        Ok(materialized_views)
+    pub async fn get_statistics(&self) -> Result<DatabaseStatistics, String> {
+        self.fetch(
+            "WITH own AS (
+                SELECT oid FROM pg_namespace
+                WHERE nspname <> 'information_schema' AND nspname NOT LIKE 'pg\\_%'
+             )
+             SELECT pg_database_size(current_database()) AS database_size,
+                    (SELECT count(*) FROM pg_class WHERE relkind IN ('r', 'p')
+                        AND relnamespace IN (SELECT oid FROM own)) AS table_count,
+                    (SELECT count(*) FROM pg_class WHERE relkind = 'i'
+                        AND relnamespace IN (SELECT oid FROM own)) AS index_count,
+                    (SELECT count(*) FROM own) AS schema_count",
+        )
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "El servidor no devolvió estadísticas.".to_string())
     }
 
-    pub async fn create_index(&self, options: &CreateIndexOptions) -> Result<String, String> {
-        println!("🦀 [SimpleDB] create_index called for index: {}", options.name);
-        
-        let schema = options.schema_name.as_deref().unwrap_or("public");
-        let unique_clause = if options.is_unique { "UNIQUE " } else { "" };
-        let index_type = options.index_type.as_deref().unwrap_or("btree");
-        let columns_clause = options.columns.join(", ");
-        let where_clause = options.where_clause.as_deref().map(|w| format!(" WHERE {}", w)).unwrap_or_default();
-        
+    pub async fn create_index(&self, options: &CreateIndexOptions) -> Result<(), String> {
+        const TYPES: &[&str] = &["btree", "hash", "gin", "gist", "spgist", "brin"];
+        if options.name.trim().is_empty() || options.columns.is_empty() {
+            return Err("El índice necesita un nombre y al menos una columna.".to_string());
+        }
+        if !TYPES.contains(&options.index_type.as_str()) {
+            return Err(format!(
+                "Tipo de índice desconocido: {}",
+                options.index_type
+            ));
+        }
+        let columns: Vec<_> = options
+            .columns
+            .iter()
+            .map(|c| sql::quote_ident(c))
+            .collect();
+        let condition = options
+            .where_clause
+            .as_deref()
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(|w| format!(" WHERE {w}"))
+            .unwrap_or_default();
         let query = format!(
-            "CREATE {}INDEX {} ON \"{}\".\"{}\" USING {} ({}){}",
-            unique_clause,
-            options.name,
-            schema,
-            options.table_name,
-            index_type,
-            columns_clause,
-            where_clause
+            "CREATE {}INDEX {} ON {} USING {} ({}){condition}",
+            if options.is_unique { "UNIQUE " } else { "" },
+            sql::quote_ident(options.name.trim()),
+            options.table.quoted(),
+            options.index_type,
+            columns.join(", "),
         );
-        
-        println!("🦀 [SimpleDB] Executing create index query: {}", query);
-        
-        match self.execute_query(&query).await {
-            Ok(_) => {
-                let message = format!("Index '{}' created successfully", options.name);
-                println!("🦀 [SimpleDB] {}", message);
-                Ok(message)
-            }
-            Err(e) => {
-                println!("🦀 [SimpleDB] Failed to create index: {}", e);
-                Err(format!("Failed to create index: {}", e))
-            }
-        }
+        self.run_text(&query).await.map(|_| ())
     }
 
-    pub async fn drop_index(&self, index_name: &str, schema_name: Option<&str>) -> Result<String, String> {
-        println!("🦀 [SimpleDB] drop_index called for index: {}", index_name);
-        
-        let schema = schema_name.unwrap_or("public");
-        let query = format!("DROP INDEX IF EXISTS \"{}\".\"{}\"", schema, index_name);
-        
-        println!("🦀 [SimpleDB] Executing drop index query: {}", query);
-        
-        match self.execute_query(&query).await {
-            Ok(_) => {
-                let message = format!("Index '{}' dropped successfully", index_name);
-                println!("🦀 [SimpleDB] {}", message);
-                Ok(message)
-            }
-            Err(e) => {
-                println!("🦀 [SimpleDB] Failed to drop index: {}", e);
-                Err(format!("Failed to drop index: {}", e))
-            }
-        }
+    pub async fn drop_index(&self, schema: &str, name: &str) -> Result<(), String> {
+        let query = format!("DROP INDEX {}", sql::qualified(schema, name));
+        self.run_text(&query).await.map(|_| ())
     }
-}
 
-// Helper function to extract columns from index definition
-fn extract_columns_from_index_definition(definition: &str) -> Vec<String> {
-    // Extract columns from CREATE INDEX definition
-    // Example: "CREATE INDEX idx_name ON table (col1, col2)"
-    if let Some(start) = definition.find('(') {
-        if let Some(end) = definition.rfind(')') {
-            let columns_str = &definition[start + 1..end];
-            return columns_str
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
+    /// Conexión independiente para exportar o importar. No frena la pantalla y lo
+    /// que cambie en su sesión (`search_path`, por ejemplo) no afecta al editor.
+    pub(crate) async fn separate_client(&self) -> Result<Client, String> {
+        if self.in_transaction() {
+            return Err("Hay una transacción abierta en el editor. Cerrala con COMMIT o ROLLBACK y volvé a intentar.".to_string());
         }
+        let config = match &*self.connected.read().await {
+            Some(c) => c.config.clone(),
+            None => return Err(NOT_CONNECTED.to_string()),
+        };
+        open_client(&config).await
     }
-    Vec::new()
 }

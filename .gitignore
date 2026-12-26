@@ -22,3 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Exports de datos: nunca se commitean
+/src-tauri/*.csv
+/src-tauri/*.json
+!/src-tauri/tauri.conf.json
+/src-tauri/*.sql
+/exports/
+vs_buildtools.exe
