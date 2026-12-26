@@ -81,6 +81,21 @@ describe("DataGrid: ventana de filas", () => {
     await user.keyboard("{ArrowDown}");
     expect(cell(3, 1)).toHaveFocus();
   });
+
+  it("cada fila conserva su franja al hacer scroll, aunque quede una con foco atrás", async () => {
+    const { user } = renderApp(
+      <DataGrid columns={["id", "nombre"]} columnTypes={[]} rows={manyRows(10_000)} />,
+    );
+    const row = (index: number) => cell(index, 0).closest("[role=row]");
+    expect(row(0)).not.toHaveClass("bg-row-stripe");
+    expect(row(1)).toHaveClass("bg-row-stripe");
+
+    await user.click(screen.getByText("nombre 2"));
+    fireEvent.scroll(screen.getByRole("grid"), { target: { scrollTop: 28 * 5000 } });
+    expect(row(2)).not.toHaveClass("bg-row-stripe");
+    expect(row(5000)).not.toHaveClass("bg-row-stripe");
+    expect(row(5001)).toHaveClass("bg-row-stripe");
+  });
 });
 
 describe("DataGrid: contenido", () => {

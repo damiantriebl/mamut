@@ -38,14 +38,17 @@ export const GridRow = memo(function GridRow({
     <div
       role="row"
       aria-rowindex={row + 2}
-      className="group/row absolute left-0 grid w-full border-b [grid-template-columns:var(--grid-columns)] hover:bg-muted/40"
+      // Por número de fila y no con `nth-child`: solo están en el DOM las filas a la vista.
+      className={`group/row absolute left-0 grid w-full border-b [grid-template-columns:var(--grid-columns)] hover:bg-row-hover ${
+        row % 2 === 1 ? "bg-row-stripe" : "bg-background"
+      }`}
       style={{ top: HEADER_HEIGHT + row * ROW_HEIGHT, height: ROW_HEIGHT }}
     >
       {rowActions && (
         <div
           role="gridcell"
           data-row={row}
-          className="sticky left-0 z-10 flex items-center justify-center border-r bg-background"
+          className="sticky left-0 z-10 flex items-center justify-center border-r bg-inherit"
         >
           {rowActions(row)}
         </div>
