@@ -1,53 +1,27 @@
-import React from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2 } from "lucide-react";
+import { cn } from "@/lib/utils";
 
 interface LoadingSpinnerProps {
-  size?: 'sm' | 'md' | 'lg';
+  size?: "sm" | "md" | "lg";
   text?: string;
   className?: string;
 }
 
-const LoadingSpinner: React.FC<LoadingSpinnerProps> = ({ 
-  size = 'md', 
-  text, 
-  className = '' 
-}) => {
-  const getSizeClasses = () => {
-    switch (size) {
-      case 'sm':
-        return 'h-4 w-4';
-      case 'md':
-        return 'h-6 w-6';
-      case 'lg':
-        return 'h-8 w-8';
-      default:
-        return 'h-6 w-6';
-    }
-  };
+const SIZES = {
+  sm: { icon: "h-4 w-4", text: "text-xs" },
+  md: { icon: "h-6 w-6", text: "text-sm" },
+  lg: { icon: "h-8 w-8", text: "text-base" },
+};
 
-  const getTextSize = () => {
-    switch (size) {
-      case 'sm':
-        return 'text-xs';
-      case 'md':
-        return 'text-sm';
-      case 'lg':
-        return 'text-base';
-      default:
-        return 'text-sm';
-    }
-  };
-
+export default function LoadingSpinner({ size = "md", text, className }: LoadingSpinnerProps) {
   return (
-    <div className={`flex items-center space-x-2 ${className}`}>
-      <Loader2 className={`animate-spin text-blue-400 ${getSizeClasses()}`} />
-      {text && (
-        <span className={`text-gray-300 ${getTextSize()}`}>
-          {text}
-        </span>
+    <div role="status" className={cn("flex items-center gap-2 text-muted-foreground", className)}>
+      <Loader2 aria-hidden className={cn("animate-spin", SIZES[size].icon)} />
+      {text ? (
+        <span className={SIZES[size].text}>{text}</span>
+      ) : (
+        <span className="sr-only">Cargando</span>
       )}
     </div>
   );
-};
-
-export default LoadingSpinner;
+}

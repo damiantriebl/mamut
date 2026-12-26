@@ -1,10 +1,18 @@
-import React, { createContext, useContext, useState, ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 
 export interface Toast {
   id: string;
   title?: string;
   message: string;
-  type: 'success' | 'error' | 'warning' | 'info';
+  type: "success" | "error" | "warning" | "info";
+  /** Milisegundos en pantalla; 0 lo deja hasta que se cierra. */
   duration?: number;
   action?: {
     label: string;
@@ -14,57 +22,38 @@ export interface Toast {
 
 interface ToastContextType {
   toasts: Toast[];
-  addToast: (toast: Omit<Toast, 'id'>) => void;
+  addToast: (toast: Omit<Toast, "id">) => void;
   removeToast: (id: string) => void;
   clearToasts: () => void;
 }
 
-const ToastContext = createContext<ToastContextType | undefined>(undefined);
+const ToastContext = createContext<ToastContextType | null>(null);
 
-export const useToast = () => {
+export function useToast(): ToastContextType {
   const context = useContext(ToastContext);
-  if (!context) {
-    throw new Error('useToast must be used within a ToastProvider');
-  }
+  if (!context) throw new Error("useToast necesita un ToastProvider");
   return context;
-};
-
-interface ToastProviderProps {
-  children: ReactNode;
 }
 
-export const ToastProvider: React.FC<ToastProviderProps> = ({ children }) => {
+export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
-  const addToast = (toast: Omit<Toast, 'id'>) => {
-    const id = Math.random().toString(36).substr(2, 9);
-    const newToast: Toast = {
-      ...toast,
-      id,
-      duration: toast.duration ?? 5000,
-    };
-
-    setToasts(prev => [...prev, newToast]);
-
-    // Auto remove toast after duration
-    if (newToast.duration && newToast.duration > 0) {
-      setTimeout(() => {
-        removeToast(id);
-      }, newToast.duration);
-    }
-  };
-
-  const removeToast = (id: string) => {
-    setToasts(prev => prev.filter(toast => toast.id !== id));
-  };
-
-  const clearToasts = () => {
-    setToasts([]);
-  };
-
-  return (
-    <ToastContext.Provider value={{ toasts, addToast, removeToast, clearToasts }}>
-      {children}
-    </ToastContext.Provider>
+  // Estas funciones no cambian nunca: así se pueden usar en un `useEffect`
+  // sin que cada aviso lo vuelva a ejecutar.
+  const addToast = useCallback(
+    (toast: Omit<Toast, "id">) =>
+      setToasts((current) => [...current, { ...toast, id: crypto.randomUUID() }]),
+    [],
   );
-};
+  const removeToast = useCallback(
+    (id: string) => setToasts((current) => current.filter((toast) => toast.id !== id)),
+    [],
+  );
+  const clearToasts = useCallback(() => setToasts([]), []);
+
+  const value = useMemo(
+    () => ({ toasts, addToast, removeToast, clearToasts }),
+    [toasts, addToast, removeToast, clearToasts],
+  );
+  return <ToastContext.Provider value={value}>{children}</ToastContext.Provider>;
+}

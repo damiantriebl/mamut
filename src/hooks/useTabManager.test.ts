@@ -1,0 +1,50 @@
+import { act, renderHook } from "@testing-library/react";
+import { beforeEach, describe, expect, it } from "vitest";
+import { useQueryHistory } from "./useQueryHistory";
+import { useTabManager } from "./useTabManager";
+
+const SECRETS = [
+  "ALTER ROLE ana PASSWORD 'clave-secreta'",
+  "alter role ana password E'clave-secreta'",
+  "ALTER ROLE ana PASSWORD $$clave-secreta$$",
+  "CREATE USER MAPPING FOR ana SERVER s OPTIONS (user 'ana', password 'clave-secreta')",
+  "CREATE SUBSCRIPTION s CONNECTION 'host=x password=clave-secreta' PUBLICATION p",
+  "INSERT INTO usuarios (email, password) VALUES ('a@b.c', 'clave-secreta')",
+  "UPDATE usuarios SET user_password = 'clave-secreta'",
+  "SELECT dblink_connect('postgresql://ana:clave-secreta@host/base')",
+];
+
+describe("lo que queda guardado en disco", () => {
+  beforeEach(() => localStorage.clear());
+
+  it("recuerda las consultas al volver a abrir", () => {
+    const first = renderHook(() => useTabManager("ana@host/base"));
+    act(() => first.result.current.openQuery("SELECT 1"));
+    first.unmount();
+
+    const second = renderHook(() => useTabManager("ana@host/base"));
+    expect(second.result.current.tabs).toMatchObject([{ kind: "query", sql: "SELECT 1" }]);
+  });
+
+  it.each(SECRETS)("no guarda la pestaña mientras tenga una contraseña: %s", (sql) => {
+    const { result } = renderHook(() => useTabManager("ana@host/base"));
+    act(() => result.current.openQuery("SELECT 1"));
+    act(() => result.current.openQuery(sql));
+
+    expect(JSON.stringify(localStorage)).not.toContain("clave-secreta");
+    expect(localStorage.getItem("tabs:ana@host/base")).toContain("SELECT 1");
+    expect(result.current.tabs).toHaveLength(2);
+  });
+
+  it.each(SECRETS)("no la guarda en el historial: %s", (sql) => {
+    const { result } = renderHook(() => useQueryHistory("ana@host/base"));
+    act(() => result.current.save(sql));
+    expect(JSON.stringify(localStorage)).not.toContain("clave-secreta");
+  });
+
+  it("una consulta que solo nombra la columna se guarda igual", () => {
+    const { result } = renderHook(() => useQueryHistory("ana@host/base"));
+    act(() => result.current.save("SELECT password FROM usuarios"));
+    expect(result.current.entries).toHaveLength(1);
+  });
+});
