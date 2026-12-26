@@ -104,8 +104,9 @@ Todo queda en tu equipo. La aplicación solo se conecta a los servidores que le 
 | Conexiones guardadas, sin contraseña | `%APPDATA%\com.postgress.app\connection_profiles.json` |
 | Consultas abiertas, historial, favoritas y preferencias | Almacenamiento local de la aplicación, en `%LOCALAPPDATA%\com.postgress.app` |
 
-Las consultas abiertas y el historial se guardan sin cifrar. Las que parecen llevar una contraseña
-(`PASSWORD '…'` o una URL con clave) no se guardan.
+Las consultas abiertas y el historial se guardan sin cifrar. Las que parecen llevar una contraseña o un
+token (`PASSWORD '…'`, `clave = '…'`, una URL con clave) no se guardan. Se detectan por el nombre: un
+`INSERT INTO usuarios VALUES ('ana', '…')`, sin las columnas, sí queda guardado.
 
 ## Límites conocidos
 
@@ -118,6 +119,8 @@ Las consultas abiertas y el historial se guardan sin cifrar. Las que parecen lle
   función que modifica datos pasa como lectura.
 - No importa respaldos con `COPY … FROM stdin`, que es lo que `pg_dump` genera por defecto: hay que
   crearlos con `--inserts`. Tampoco archivos con comandos de `psql`.
+- El CSV lleva los valores tal como están en la base. Si un texto empieza con `=`, `+`, `-` o `@`, Excel
+  puede tomarlo como fórmula: cuidado al abrir ahí datos que cargaron otras personas.
 - No maneja migraciones ni respaldos programados.
 
 ## Licencia

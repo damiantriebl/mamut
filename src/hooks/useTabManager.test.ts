@@ -12,6 +12,16 @@ const SECRETS = [
   "INSERT INTO usuarios (email, password) VALUES ('a@b.c', 'clave-secreta')",
   "UPDATE usuarios SET user_password = 'clave-secreta'",
   "SELECT dblink_connect('postgresql://ana:clave-secreta@host/base')",
+  `UPDATE usuarios SET "password" = 'clave-secreta'`,
+  `UPDATE usuarios SET (email, "password") = ('a@b.c', 'clave-secreta')`,
+  "ALTER ROLE ana PASSWORD /* nueva */ 'clave-secreta'",
+  "ALTER ROLE ana PASSWORD -- nueva\n 'clave-secreta'",
+  "ALTER ROLE ana PASSWORD '--clave-secreta'",
+  `UPDATE servicios SET datos = '{"password": "clave-secreta"}'`,
+  "INSERT INTO usuarios (email /* (único) */, password) VALUES ('a@b.c', 'clave-secreta')",
+  "UPDATE usuarios SET contraseña = 'clave-secreta'",
+  "UPDATE usuarios SET clave = 'clave-secreta'",
+  "UPDATE servicios SET api_key = 'clave-secreta', token = 'x'",
 ];
 
 describe("lo que queda guardado en disco", () => {
@@ -42,9 +52,14 @@ describe("lo que queda guardado en disco", () => {
     expect(JSON.stringify(localStorage)).not.toContain("clave-secreta");
   });
 
-  it("una consulta que solo nombra la columna se guarda igual", () => {
+  it.each([
+    "SELECT password FROM usuarios",
+    `SELECT id, "password" FROM usuarios WHERE email = 'a@b.c'`,
+    "SELECT length(password)::int, clave_externa FROM usuarios",
+    "SELECT 1 -- sin contraseñas\n WHERE 'a' = 'a'",
+  ])("una consulta que solo nombra la columna se guarda igual: %s", (sql) => {
     const { result } = renderHook(() => useQueryHistory("ana@host/base"));
-    act(() => result.current.save("SELECT password FROM usuarios"));
+    act(() => result.current.save(sql));
     expect(result.current.entries).toHaveLength(1);
   });
 });
