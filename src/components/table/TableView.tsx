@@ -47,6 +47,8 @@ export interface TableViewProps {
   refreshKey: number;
   /** Abre otra tabla ya filtrada, por ejemplo al seguir una clave foránea. */
   onOpenTable: (table: TableRef, filters: Filter[]) => void;
+  /** Abre el análisis de una columna de pgvector. */
+  onOpenVectors: (table: TableRef, column: string) => void;
 }
 
 export function TableView(props: TableViewProps) {

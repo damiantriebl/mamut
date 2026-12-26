@@ -26,9 +26,27 @@ import type {
   TableRef,
   ViewInfo,
 } from "@/types/database";
+import type {
+  CreateVectorIndex,
+  IndexProgress,
+  MapRequest,
+  RecallReport,
+  RecallRequest,
+  SearchRequest,
+  VectorIndexes,
+  VectorMap,
+  VectorOverview,
+  VectorQuality,
+  VectorSearch,
+  VectorTarget,
+} from "@/types/vectors";
 
 /** Solo esquema y nombre: Rust no espera los demás campos de `TableInfo` o `ViewInfo`. */
 const ref = ({ schema, name }: TableRef): TableRef => ({ schema, name });
+const vectorRef = ({ table, column }: VectorTarget): VectorTarget => ({
+  table: ref(table),
+  column,
+});
 
 export const db = {
   // Conexiones
@@ -76,6 +94,40 @@ export const db = {
   statistics: () => invoke<DatabaseStatistics>("get_database_statistics"),
   createIndex: (options: CreateIndexOptions) => invoke<void>("create_index", { options }),
   dropIndex: (schema: string, name: string) => invoke<void>("drop_index", { schema, name }),
+
+  // Vectores. Lo que lleva `runId` puede tardar y se corta con `cancel`.
+  vectorColumns: () => invoke<VectorOverview>("get_vector_columns"),
+  vectorMap: (request: MapRequest, runId: string) =>
+    invoke<VectorMap>("get_vector_map", {
+      request: { ...request, target: vectorRef(request.target) },
+      runId,
+    }),
+  searchVectors: (request: SearchRequest) =>
+    invoke<VectorSearch>("search_vectors", {
+      request: { ...request, target: vectorRef(request.target) },
+    }),
+  vectorQuality: (target: VectorTarget, runId: string) =>
+    invoke<VectorQuality>("get_vector_quality", { target: vectorRef(target), runId }),
+  vectorIndexes: (target: VectorTarget) =>
+    invoke<VectorIndexes>("get_vector_indexes", { target: vectorRef(target) }),
+  /** El SQL que ejecuta `createVectorIndex`, para mostrarlo antes. */
+  vectorIndexSql: (options: CreateVectorIndex) =>
+    invoke<string>("get_vector_index_sql", {
+      options: { ...options, target: vectorRef(options.target) },
+    }),
+  createVectorIndex: (options: CreateVectorIndex, runId: string) =>
+    invoke<void>("create_vector_index", {
+      options: { ...options, target: vectorRef(options.target) },
+      runId,
+    }),
+  /** `null` si no se está creando ninguno en esa tabla. */
+  vectorIndexProgress: (target: VectorTarget) =>
+    invoke<IndexProgress | null>("get_vector_index_progress", { target: vectorRef(target) }),
+  vectorRecall: (request: RecallRequest, runId: string) =>
+    invoke<RecallReport>("measure_vector_recall", {
+      request: { ...request, target: vectorRef(request.target) },
+      runId,
+    }),
 
   // Archivos. Rust solo acepta rutas elegidas en estos dos diálogos.
   /** Ruta donde guardar, o `null` si se canceló. */

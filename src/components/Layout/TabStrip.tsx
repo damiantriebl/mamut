@@ -1,5 +1,5 @@
 import { useEffect, useRef, type KeyboardEvent } from "react";
-import { Eye, Filter, Plus, Table2, TerminalSquare, X } from "lucide-react";
+import { Eye, Filter, Plus, ScatterChart, Table2, TerminalSquare, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Tab } from "@/hooks/useTabManager";
 import { cn } from "@/lib/utils";
@@ -125,13 +125,22 @@ export function TabStrip({ tabs, activeId, onActivate, onClose, onNewQuery }: Ta
 
 function TabIcon({ tab }: { tab: Tab }) {
   const Icon =
-    tab.kind === "query" ? TerminalSquare : tab.filters.length > 0 ? Filter : tab.isView ? Eye : Table2;
+    tab.kind === "query"
+      ? TerminalSquare
+      : tab.kind === "vectors"
+        ? ScatterChart
+        : tab.filters.length > 0
+          ? Filter
+          : tab.isView
+            ? Eye
+            : Table2;
   return <Icon aria-hidden className="h-3.5 w-3.5 shrink-0" />;
 }
 
 /** Distingue dos pestañas con el mismo nombre: otro esquema u otro filtro. */
 function describeTab(tab: Tab) {
   if (tab.kind === "query") return tab.title;
+  if (tab.kind === "vectors") return `Vectores de ${tab.table.schema}.${tab.table.name}.${tab.column}`;
   const filters = tab.filters.map((f) => `${f.column} ${f.operator} ${f.value}`.trim());
   return [`${tab.table.schema}.${tab.table.name}`, ...filters].join("\n");
 }

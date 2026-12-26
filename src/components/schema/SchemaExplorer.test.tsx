@@ -122,6 +122,7 @@ function open(extra: Partial<SchemaExplorerProps> = {}) {
     refreshKey: 0,
     onOpenTable: vi.fn(),
     onOpenQuery: vi.fn(),
+    onOpenVectors: vi.fn(),
     onImported: vi.fn(),
     ...extra,
   };

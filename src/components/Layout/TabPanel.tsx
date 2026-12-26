@@ -2,6 +2,7 @@ import { memo, useRef } from "react";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { QueryPanel } from "@/components/query/QueryPanel";
 import { TableView } from "@/components/table/TableView";
+import { VectorPanel } from "@/components/vectors/VectorPanel";
 import type { Tab } from "@/hooks/useTabManager";
 import type { Environment } from "@/types/connection";
 import type { Filter, QueryResult, TableRef } from "@/types/database";
@@ -14,6 +15,9 @@ interface TabPanelProps {
   environment: Environment | null;
   refreshKey: number;
   onOpenTable: (table: TableRef, filters: Filter[]) => void;
+  onOpenVectors: (table: TableRef, column: string) => void;
+  onOpenQuery: (sql: string, title?: string) => void;
+  onStructureChanged: () => void;
   onSqlChange: (id: string, sql: string) => void;
   onExecuted: (result: QueryResult | null) => void;
 }
@@ -26,6 +30,9 @@ export const TabPanel = memo(function TabPanel({
   environment,
   refreshKey,
   onOpenTable,
+  onOpenVectors,
+  onOpenQuery,
+  onStructureChanged,
   onSqlChange,
   onExecuted,
 }: TabPanelProps) {
@@ -51,6 +58,16 @@ export const TabPanel = memo(function TabPanel({
             active={active}
             refreshKey={seenRefresh.current}
             onOpenTable={onOpenTable}
+            onOpenVectors={onOpenVectors}
+          />
+        ) : tab.kind === "vectors" ? (
+          <VectorPanel
+            target={tab}
+            environment={environment}
+            refreshKey={seenRefresh.current}
+            onOpenTable={onOpenTable}
+            onOpenQuery={onOpenQuery}
+            onStructureChanged={onStructureChanged}
           />
         ) : (
           <QueryPanel

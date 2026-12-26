@@ -56,6 +56,7 @@ async function open(props: Partial<TableViewProps> = {}) {
     active: true,
     refreshKey: 0,
     onOpenTable,
+    onOpenVectors: vi.fn(),
     ...props,
   };
   const view = renderApp(<TableView {...all} />);

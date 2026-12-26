@@ -66,6 +66,10 @@ export function Workspace({
     (table: TableRef, filters: Filter[]) => latest.current.openTable(table, { filters }),
     [],
   );
+  const openVectors = useCallback(
+    (table: TableRef, column: string) => latest.current.openVectors(table, column),
+    [],
+  );
   const openQuery = useCallback(
     (sql?: string, title?: string) => latest.current.openQuery(sql, title),
     [],
@@ -142,6 +146,7 @@ export function Workspace({
               refreshKey={session.refreshKey}
               onOpenTable={openTable}
               onOpenQuery={openQuery}
+              onOpenVectors={openVectors}
               onImported={session.handleImported}
             />
           </ErrorBoundary>
@@ -164,6 +169,9 @@ export function Workspace({
                 environment={environment}
                 refreshKey={session.refreshKey}
                 onOpenTable={openFiltered}
+                onOpenVectors={openVectors}
+                onOpenQuery={openQuery}
+                onStructureChanged={session.handleImported}
                 onSqlChange={updateSql}
                 onExecuted={session.handleExecuted}
               />

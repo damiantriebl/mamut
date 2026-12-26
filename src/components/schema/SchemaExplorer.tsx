@@ -38,6 +38,8 @@ export interface SchemaExplorerProps {
   refreshKey: number;
   onOpenTable: (table: TableRef, options: { isView: boolean }) => void;
   onOpenQuery: (sql: string, title?: string) => void;
+  /** Abre el análisis de una columna de pgvector. */
+  onOpenVectors: (table: TableRef, column: string) => void;
   /** Un archivo SQL pudo cambiar estructura y datos. Quien lo recibe cambia `refreshKey`. */
   onImported: () => void;
 }
@@ -53,6 +55,7 @@ function Explorer({
   refreshKey,
   onOpenTable,
   onOpenQuery,
+  onOpenVectors,
   onImported,
 }: SchemaExplorerProps) {
   const { addToast } = useToast();
@@ -119,6 +122,7 @@ function Explorer({
   const actions: ExplorerActions = {
     openTable: ({ schema, name }, options) => onOpenTable({ schema, name }, options),
     openQuery: onOpenQuery,
+    openVectors: ({ schema, name }, column) => onOpenVectors({ schema, name }, column),
     copyName,
     exportTable: ({ schema, name }) => setExporting({ schema, name }),
     createIndex: ({ schema, name }) => setIndexing({ schema, name }),

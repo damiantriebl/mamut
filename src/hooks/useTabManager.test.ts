@@ -63,3 +63,18 @@ describe("lo que queda guardado en disco", () => {
     expect(result.current.entries).toHaveLength(1);
   });
 });
+
+it("abre una sola pestaña de vectores por columna y no la recuerda entre sesiones", () => {
+  const { result, unmount } = renderHook(() => useTabManager("vectores"));
+  const table = { schema: "public", name: "documentos" };
+  act(() => result.current.openVectors(table, "embedding"));
+  act(() => result.current.openVectors(table, "resumen"));
+  act(() => result.current.openVectors(table, "embedding"));
+  expect(result.current.tabs.map((t) => t.title)).toEqual([
+    "documentos.embedding",
+    "documentos.resumen",
+  ]);
+  expect(result.current.activeId).toBe(result.current.tabs[0].id);
+  unmount();
+  expect(renderHook(() => useTabManager("vectores")).result.current.tabs).toEqual([]);
+});

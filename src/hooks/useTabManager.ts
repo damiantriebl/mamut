@@ -19,7 +19,16 @@ export interface QueryTab {
   sql: string;
 }
 
-export type Tab = TableTab | QueryTab;
+/** Análisis de una columna de pgvector. */
+export interface VectorTab {
+  id: string;
+  kind: "vectors";
+  title: string;
+  table: TableRef;
+  column: string;
+}
+
+export type Tab = TableTab | QueryTab | VectorTab;
 
 interface State {
   tabs: Tab[];
@@ -90,6 +99,27 @@ export function useTabManager(connectionKey: string) {
         return { tabs: [...s.tabs, tab], activeId: tab.id };
       });
     },
+
+    /** Una sola pestaña por columna: vuelve a la que ya está, con su mapa hecho. */
+    openVectors: ({ schema, name }: TableRef, column: string) =>
+      setState((s) => {
+        const open = s.tabs.find(
+          (t) =>
+            t.kind === "vectors" &&
+            t.table.schema === schema &&
+            t.table.name === name &&
+            t.column === column,
+        );
+        if (open) return { ...s, activeId: open.id };
+        const tab: VectorTab = {
+          id: newId(),
+          kind: "vectors",
+          title: `${name}.${column}`,
+          table: { schema, name },
+          column,
+        };
+        return { tabs: [...s.tabs, tab], activeId: tab.id };
+      }),
 
     openQuery: (sql = "", title?: string) =>
       add((tabs) => ({ id: newId(), kind: "query", title: title ?? nextQueryTitle(tabs), sql })),

@@ -32,6 +32,9 @@ keyring = "2.0"
 uuid = { version = "1.0", features = ["v4"] }
 log = "0.4"
 env_logger = "0.10"
+# El mapa de vectores.
+bhtsne = { version = "0.7", default-features = false }
+rayon = "1"
 
 [dev-dependencies]
 tempfile = "3.8"

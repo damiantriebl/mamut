@@ -47,7 +47,7 @@ pub struct Pagination {
 
 const NOT_CONNECTED: &str = "No hay una conexión activa.";
 /// La interfaz reconoce una consulta cancelada por este comienzo.
-const CANCELLED: &str = "Consulta cancelada";
+pub(crate) const CANCELLED: &str = "Consulta cancelada";
 const INTERRUPTED: &str = "El servidor cortó la consulta";
 const NULL_CHARACTER: &str =
     "El texto tiene un carácter nulo (\\0), que PostgreSQL no admite. No se ejecutó nada.";
@@ -64,7 +64,7 @@ pub(crate) struct TextResult {
     pub affected: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableRef {
     pub schema: String,
     pub name: String,
@@ -198,7 +198,7 @@ pub struct CreateIndexOptions {
 #[derive(Default)]
 pub struct SimpleDatabase {
     connection: RwLock<Option<Arc<Connection>>>,
-    runs: Runs,
+    pub(crate) runs: Runs,
 }
 
 /// Ejecuta SQL con el protocolo simple: el servidor devuelve cada valor como
@@ -452,7 +452,7 @@ pub(crate) fn where_clause(filters: &[Filter]) -> Result<String, String> {
     Ok(format!(" WHERE {}", conditions.join(" AND ")))
 }
 
-fn key_condition(key: &Map<String, Value>) -> String {
+pub(crate) fn key_condition(key: &Map<String, Value>) -> String {
     key.iter()
         .map(|(column, value)| match value {
             Value::Null => format!("{} IS NULL", sql::quote_ident(column)),
@@ -466,7 +466,7 @@ fn key_condition(key: &Map<String, Value>) -> String {
         .join(" AND ")
 }
 
-async fn run(client: &Client, query: &str) -> Result<QueryResult, String> {
+pub(crate) async fn run(client: &Client, query: &str) -> Result<QueryResult, String> {
     let start = Instant::now();
     let text = query_text(client, query).await?;
     let row_count = text.rows.len();
@@ -617,7 +617,7 @@ impl SimpleDatabase {
 
     /// Hace algo pedido desde la pantalla, sin arruinar la transacción que el usuario
     /// tenga abierta si falla.
-    async fn operate<T>(
+    pub(crate) async fn operate<T>(
         &self,
         purpose: Purpose,
         work: impl AsyncFnOnce(&Client) -> Result<T, String>,
