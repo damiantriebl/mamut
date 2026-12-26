@@ -90,7 +90,6 @@ conexión.
 | `src/components/` | Pantallas, una carpeta por área |
 | `src/services/database.ts` | Todos los comandos que la interfaz le pide al motor |
 | `src-tauri/src/` | Motor: conexiones, consultas, exportación e importación |
-| `docs/historial/` | Documentos de versiones anteriores, sin vigencia |
 
 ### Tests del motor
 
@@ -152,4 +151,5 @@ token (`PASSWORD '…'`, `clave = '…'`, una URL con clave) no se guardan. Se d
 
 ## Licencia
 
-Todavía no tiene una licencia definida.
+[MIT](LICENSE): podés usarlo, modificarlo y distribuirlo, también con fines comerciales, si conservás el aviso
+de autoría. Se entrega sin garantías.
